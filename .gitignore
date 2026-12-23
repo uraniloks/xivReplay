@@ -1,0 +1,22 @@
+# Local builds and FFmpeg binaries
+/target/
+/dist/
+/tools/*.exe
+/vendor/eframe/.cargo-ok
+/vendor/eframe/.cargo_vcs_info.json
+/vendor/eframe/Cargo.lock
+
+# Local configuration, diagnostics and media
+.env
+.env.*
+*.log
+/metadata.json
+/deps.txt
+/ui-preview*.png
+/config.json
+*.mp4
+*.mkv
+*.ts
+*.wav
+*.pcm
+*.dmp

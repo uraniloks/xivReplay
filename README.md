@@ -4,6 +4,8 @@
 
 **[Скачать установщик xivReplay для Windows](https://github.com/uraniloks/xivReplay/releases/latest/download/xivReplay-Setup.exe)** · [Все версии](https://github.com/uraniloks/xivReplay/releases)
 
+[Код на Rust](src) · [Сборка](#сборка-из-исходников) · [Руководство](distribution/README.md) · [Что нового в 0.10.3](distribution/v0.10.3.md)
+
 ## Первый запуск
 
 1. Установи xivReplay и выбери монитор или окно приложения.
@@ -34,6 +36,40 @@
 При переходе с 0.9.0 или 0.9.1 ещё действуют прежние кнопки **Скачать обновление** и **Обновить и перезапустить**.
 
 Если у тебя версия 0.8.4 или раньше, закрой её через «Выход» в трее и один раз запусти установщик по ссылке выше.
+
+## Сборка из исходников
+
+Код xivReplay открыт под [лицензией MIT](LICENSE). Первые исходники версии 0.10.3 появились в ветке `main` уже после создания тега `v0.10.3`. Используй Git или [скачай ZIP ветки main](https://github.com/uraniloks/xivReplay/archive/refs/heads/main.zip).
+
+Для Windows x64 подойдёт Rust stable. Сборка проверена с Rust 1.100.0 для `x86_64-pc-windows-gnu` и MinGW-w64 из w64devkit. Добавь каталог с `gcc.exe` и `windres.exe` в PATH. Для MSVC нужны Visual Studio Build Tools с поддержкой C++ и Windows SDK.
+
+```powershell
+git clone https://github.com/uraniloks/xivReplay.git
+cd xivReplay
+cargo test --locked --release
+cargo build --locked --release
+```
+
+Для записи и просмотра клипов скопируй **ffmpeg.exe** и **ffprobe.exe** из папки `tools` установленного xivReplay 0.10.3 в `tools` проекта. Их также можно взять из [FFmpeg 9.1 Essentials от Gyan](https://www.gyan.dev/ffmpeg/builds/). После этого запускай `target\release\xivreplay.exe`.
+
+| Файл в комплекте 0.10.3 | SHA-256 |
+| --- | --- |
+| ffmpeg.exe | `ed8f66cb877087a96f5bbb40a2944f0e764f2ad8870d5cb647360d912e62bc07` |
+| ffprobe.exe | `df0199f606faa88e9ad192732a7c3987acfb647663534c297772e17730611a08` |
+
+```powershell
+Get-FileHash .\tools\ffmpeg.exe, .\tools\ffprobe.exe
+.\build.ps1 -SkipBuild
+```
+
+Переносимая сборка появится в `dist\xivReplay` и `dist\xivReplay.zip`. Для установщика запусти `.\build.ps1 -SkipBuild -Installer` с Inno Setup 6.7.3. Путь к `ISCC.exe` можно передать через `-IsccPath`. После изменений убери `-SkipBuild`, чтобы заново собрать приложение.
+
+## Как помочь проекту
+
+- За захват и буфер отвечают [engine.rs](src/engine.rs) и [capture_backend.rs](src/capture_backend.rs), за звук — [audio.rs](src/audio.rs) и [app_audio.rs](src/app_audio.rs). Интерфейс начинается в [ui.rs](src/ui.rs).
+- Cargo подключает [изменённую библиотеку eframe](vendor/eframe/REPLAY-LITE-PATCH.md) из этого репозитория. Канал обновлений задаёт `release-repo.txt`. Сборка из форка по умолчанию проверяет релизы основного проекта.
+- Перед pull request запусти `cargo fmt --check`, `cargo clippy --locked --release --all-targets -- -D warnings` и обычные тесты. Часть дополнительных проверок захватывает реальный экран и звук. Выбирай их по отдельности, сверяясь с [описанием проверок](VALIDATION.md).
+- В [сообщении об ошибке](https://github.com/uraniloks/xivReplay/issues) укажи версию программы, Windows, видеокарту, режим захвата и шаги для повторения. Перед отправкой убери из логов личные пути и названия окон.
 
 ## О дистрибутиве
 
