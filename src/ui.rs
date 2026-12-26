@@ -1013,15 +1013,15 @@ impl App {
         }
     }
 
+    fn window_visible(&self) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+        self.hwnd != 0
+            && unsafe { IsWindowVisible(self.hwnd as _) != 0 && IsIconic(self.hwnd as _) == 0 }
+    }
+
     fn mixer_card(&mut self, ui: &mut egui::Ui) {
         ui.vertical(|ui| {
-            use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic,IsWindowVisible};
-            let visible = self.snapshot_frames.is_none() && !self.allow_exit && unsafe {
-                IsWindowVisible(self.hwnd as _) != 0 && IsIconic(self.hwnd as _) == 0
-            };
-            if visible && (self.cfg.mic_on || self.cfg.desktop_on) {
-                ui.ctx().request_repaint_after(Duration::from_millis(75));
-            }
+            let visible = self.snapshot_frames.is_none() && !self.allow_exit && self.window_visible();
             let (desktop_peak, mic_peak, unavailable) = if self.status.active {
                 (
                     f32::from_bits(self.levels.desktop_peak.load(Ordering::Relaxed)),
@@ -1033,6 +1033,13 @@ impl App {
             } else {
                 (0.0, 0.0, (false, false))
             };
+            if visible && (self.cfg.mic_on || self.cfg.desktop_on) {
+                // Idle preview accumulates peaks between paints. Only slow it
+                // down when unfocused and below the second meter segment.
+                let quiet = !self.status.active && !ui.input(|i| i.focused)
+                    && desktop_peak.max(mic_peak) <= 1. / (28. * 28.);
+                ui.ctx().request_repaint_after(Duration::from_millis(if quiet { 250 } else { 75 }));
+            }
             let warning = match unavailable {
                 (true, true) => Some("Звук компьютера и микрофон временно недоступны"),
                 (true, false) => Some("Звук компьютера временно недоступен"),
@@ -1651,20 +1658,15 @@ impl eframe::App for App {
                 Err(error) => self.set_notice(Tone::Warning, error.to_string()),
             }
         }
-        if self.check_receipt && !self.allow_exit {
-            use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
-            if self.hwnd != 0
-                && unsafe { IsWindowVisible(self.hwnd as _) != 0 && IsIconic(self.hwnd as _) == 0 }
-            {
-                self.check_receipt = false;
-                match crate::updates::update_result() {
-                    Some(true) => self.show_changes = true,
-                    Some(false) => self.set_notice(
-                        Tone::Error,
-                        "Не удалось установить обновление. Старая версия сохранена.",
-                    ),
-                    None => {}
-                }
+        if self.check_receipt && !self.allow_exit && self.window_visible() {
+            self.check_receipt = false;
+            match crate::updates::update_result() {
+                Some(true) => self.show_changes = true,
+                Some(false) => self.set_notice(
+                    Tone::Error,
+                    "Не удалось установить обновление. Старая версия сохранена.",
+                ),
+                None => {}
             }
         }
         if self.source_prompt.is_none() && !self.show_changes {
@@ -1691,15 +1693,15 @@ impl eframe::App for App {
         if let Some(at) = self.save_at {
             ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));
         }
-        if (self.picker.is_some() || self.cfg.window_mode)
-            && !ctx.input(|i| i.viewport().minimized.unwrap_or(false))
-        {
-            ctx.request_repaint_after(Duration::from_secs(1));
-        }
-        if (self.status.active || self.status.recovering || self.pending.is_some())
-            && !ctx.input(|i| i.viewport().minimized.unwrap_or(false))
-        {
-            ctx.request_repaint_after(Duration::from_millis(200));
+        // A window started directly in the tray is hidden but not minimized.
+        // Events, deferred config writes and update checks wake it separately.
+        if self.window_visible() {
+            if self.picker.is_some() || self.cfg.window_mode {
+                ctx.request_repaint_after(Duration::from_secs(1));
+            }
+            if self.status.active || self.status.recovering || self.pending.is_some() {
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
         }
         self.draw_content(ctx);
         if self.source_prompt.is_some() {
@@ -2048,14 +2050,8 @@ impl App {
                             frame.show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
                                 if let Some(mut gallery) = self.gallery.take() {
-                                    use windows_sys::Win32::UI::WindowsAndMessaging::{
-                                        IsIconic, IsWindowVisible,
-                                    };
-                                    let visible = self.source_prompt.is_none()
-                                        && unsafe {
-                                            IsIconic(self.hwnd as _) == 0
-                                                && IsWindowVisible(self.hwnd as _) != 0
-                                        };
+                                    let visible =
+                                        self.source_prompt.is_none() && self.window_visible();
                                     let mut ask = self.cfg.confirm_clip_delete;
                                     if !gallery.show(
                                         ui,

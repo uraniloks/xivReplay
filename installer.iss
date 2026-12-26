@@ -62,6 +62,11 @@ Source: "{#Payload}\tools\ffmpeg.exe"; DestDir: "{app}\tools"; Flags: ignorevers
 Source: "{#Payload}\tools\ffprobe.exe"; DestDir: "{app}\tools"; Flags: ignoreversion
 Source: "{#Payload}\tools\FFMPEG-LICENSE.txt"; DestDir: "{app}\tools"; Flags: ignoreversion
 Source: "{#Payload}\tools\FFMPEG-README.txt"; DestDir: "{app}\tools"; Flags: ignoreversion
+#ifdef AmdWorker
+Source: "{#Payload}\tools\xiv-amd-v1.exe"; DestDir: "{app}\tools"; Flags: ignoreversion
+Source: "{#Payload}\tools\xiv-amd-v1-notice.txt"; DestDir: "{app}\tools"; Flags: ignoreversion
+Source: "{#Payload}\tools\xiv-amd-v1-source.tar.xz"; DestDir: "{app}\tools"; Flags: ignoreversion
+#endif
 Source: "{#Payload}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Payload}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Payload}\THIRD-PARTY-LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion

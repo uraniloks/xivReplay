@@ -4,7 +4,7 @@
 
 **[Скачать установщик xivReplay для Windows](https://github.com/uraniloks/xivReplay/releases/latest/download/xivReplay-Setup.exe)** · [Все версии](https://github.com/uraniloks/xivReplay/releases)
 
-[Код на Rust](src) · [Сборка](#сборка-из-исходников) · [Руководство](distribution/README.md) · [Что нового в 0.10.3](distribution/v0.10.3.md)
+[Код на Rust](src) · [Сборка](#сборка-из-исходников) · [Руководство](distribution/README.md) · [Что нового в 0.10.4](distribution/v0.10.4.md)
 
 ## Первый запуск
 
@@ -39,7 +39,7 @@
 
 ## Сборка из исходников
 
-Код xivReplay открыт под [лицензией MIT](LICENSE). Первые исходники версии 0.10.3 появились в ветке `main` уже после создания тега `v0.10.3`. Используй Git или [скачай ZIP ветки main](https://github.com/uraniloks/xivReplay/archive/refs/heads/main.zip).
+Код приложения xivReplay открыт под [лицензией MIT](LICENSE). Для сборки 0.10.4 используй тег `v0.10.4` или [скачай исходники версии 0.10.4](https://github.com/uraniloks/xivReplay/archive/refs/tags/v0.10.4.zip). Лицензия дополнительного модуля FFmpeg указана в [инструкции по сборке](tools/amd/README.md).
 
 Для Windows x64 подойдёт Rust stable. Сборка проверена с Rust 1.100.0 для `x86_64-pc-windows-gnu` и MinGW-w64 из w64devkit. Добавь каталог с `gcc.exe` и `windres.exe` в PATH. Для MSVC нужны Visual Studio Build Tools с поддержкой C++ и Windows SDK.
 
@@ -50,9 +50,9 @@ cargo test --locked --release
 cargo build --locked --release
 ```
 
-Для записи и просмотра клипов скопируй **ffmpeg.exe** и **ffprobe.exe** из папки `tools` установленного xivReplay 0.10.3 в `tools` проекта. Их также можно взять из [FFmpeg 9.1 Essentials от Gyan](https://www.gyan.dev/ffmpeg/builds/). После этого запускай `target\release\xivreplay.exe`.
+Для записи и просмотра клипов скопируй **ffmpeg.exe** и **ffprobe.exe** из папки `tools` установленного xivReplay 0.10.4 в `tools` проекта. Их также можно взять из [FFmpeg 9.1 Essentials от Gyan](https://www.gyan.dev/ffmpeg/builds/). После этого запускай `target\release\xivreplay.exe`.
 
-| Файл в комплекте 0.10.3 | SHA-256 |
+| Файл в комплекте 0.10.4 | SHA-256 |
 | --- | --- |
 | ffmpeg.exe | `ed8f66cb877087a96f5bbb40a2944f0e764f2ad8870d5cb647360d912e62bc07` |
 | ffprobe.exe | `df0199f606faa88e9ad192732a7c3987acfb647663534c297772e17730611a08` |
@@ -76,3 +76,5 @@ Get-FileHash .\tools\ffmpeg.exe, .\tools\ffprobe.exe
 Здесь публикуются готовые сборки. Видео и звук обрабатываются на компьютере. Для проверки обновлений приложение обращается к GitHub. Клипы и логи автоматически не отправляются.
 
 В комплект входят FFmpeg и FFprobe из [сборки Gyan](https://www.gyan.dev/ffmpeg/builds/) под GPLv3. [Исходный код FFmpeg для этой сборки](https://github.com/FFmpeg/FFmpeg/commit/74e4393595). Сведения о компонентах и лицензии включены в установщик.
+
+Для ускорения захвата монитора на AMD можно собрать [отдельный модуль FFmpeg с фильтром xiv_nv12](tools/amd/README.md) под LGPL-2.1-or-later. Собери его до запуска `build.ps1`. Скрипт упаковки добавит модуль, уведомления о лицензиях и архив исходников в установщик и ZIP. Без этого модуля приложение использует обычный FFmpeg.

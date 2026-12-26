@@ -543,14 +543,18 @@ mod tests {
         let mut player = crate::playback::Player::new(&file, 1., 2., None, [1280, 720])?;
         let mut cursor = 1.;
         let mut frames = 0;
+        let mut ticks = 0;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
         while cursor < 2. && std::time::Instant::now() < deadline {
+            ticks += 1;
             if let Some(frame) = player.tick(&mut cursor)? {
                 assert_eq!(frame.size, [1280, 720]);
                 frames += 1;
             }
-            std::thread::sleep(std::time::Duration::from_millis(12));
+            std::thread::sleep(player.next_tick());
         }
+        assert_eq!(cursor, 2.);
+        println!("{ticks} preview ticks including startup");
         assert!(frames > 12);
         drop(player);
         fs::rename(&file, root.join("renamed.mp4"))?;

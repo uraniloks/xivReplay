@@ -34,6 +34,18 @@ try {
     New-Item -ItemType Directory -Force "$destination\tools" | Out-Null
     Copy-Item -LiteralPath 'target\release\xivreplay.exe' -Destination "$destination\xivReplay.exe"
     Copy-Item -LiteralPath 'tools\ffmpeg.exe','tools\ffprobe.exe','tools\FFMPEG-README.txt','tools\FFMPEG-LICENSE.txt' -Destination "$destination\tools"
+    $workerFiles = @('xiv-amd-v1.exe', 'xiv-amd-v1-source.tar.xz', 'xiv-amd-v1-notice.txt')
+    if (Test-Path -LiteralPath "tools\$($workerFiles[0])" -PathType Leaf) {
+        foreach ($file in $workerFiles) {
+            if (-not (Test-Path -LiteralPath "tools\$file" -PathType Leaf)) {
+                throw "Missing tools\$file. Rebuild the AMD worker using tools\amd\README.md."
+            }
+            Copy-Item -LiteralPath "tools\$file" -Destination "$destination\tools"
+        }
+        $defines += '/DAmdWorker'
+    } elseif (Test-Path -LiteralPath "$destination\tools\$($workerFiles[0])") {
+        throw "Stale AMD worker in $destination. Use a clean package directory."
+    }
     Copy-Item -LiteralPath 'distribution\README.md','VALIDATION.md','LICENSE' -Destination $destination
     Copy-Item -LiteralPath 'vendor\eframe\REPLAY-LITE-PATCH.md' -Destination "$destination\RUNTIME-PATCH.txt"
     if (Test-Path -LiteralPath 'THIRD-PARTY-LICENSES.txt') { Copy-Item -LiteralPath 'THIRD-PARTY-LICENSES.txt' -Destination $destination }

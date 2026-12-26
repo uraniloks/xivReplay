@@ -17,7 +17,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-const FPS: f64 = 24.;
+const FPS: usize = 24;
+
+// Schedule against the same clock as tick(), not the time of the last UI
+// refresh. Input events may cause extra refreshes between two video frames.
+fn frame_delay(frame: usize, elapsed: Duration, length: f64) -> Duration {
+    let deadline = Duration::from_secs_f64((frame as f64 / FPS as f64).min(length));
+    deadline
+        .checked_sub(elapsed)
+        .filter(|delay| !delay.is_zero())
+        .unwrap_or(Duration::from_millis(10))
+}
 struct Decoder(Child);
 impl Drop for Decoder {
     fn drop(&mut self) {
@@ -183,6 +193,10 @@ impl Player {
         track: Option<usize>,
         size: [usize; 2],
     ) -> Result<Self> {
+        anyhow::ensure!(
+            from.is_finite() && until.is_finite() && from >= 0. && from < until,
+            "Некорректный отрезок для просмотра"
+        );
         let mut cmd = video_cmd(path, from);
         cmd.args([
             "-t",
@@ -192,7 +206,7 @@ impl Player {
             "-map",
             "0:v:0",
             "-vf",
-            &format!("fps=24,{}", scale(size)),
+            &format!("fps={FPS},{}", scale(size)),
             "-c:v",
             "rawvideo",
             "-threads",
@@ -222,6 +236,13 @@ impl Player {
         })
     }
 
+    pub fn next_tick(&self) -> Duration {
+        match self.started {
+            Some(start) => frame_delay(self.frame, start.elapsed(), self.until - self.from),
+            None => Duration::from_millis(10),
+        }
+    }
+
     pub fn tick(&mut self, cursor: &mut f64) -> Result<Option<ColorImage>> {
         if self.started.is_none()
             && self.audio.is_some()
@@ -234,7 +255,7 @@ impl Player {
             .started
             .map_or(0., |start| start.elapsed().as_secs_f64());
         *cursor = (self.from + elapsed).min(self.until);
-        let target = (elapsed * FPS) as usize;
+        let target = (elapsed * FPS as f64) as usize;
         let mut image = None;
         while self.frame <= target {
             match self.rx.try_recv() {
@@ -264,5 +285,26 @@ impl Player {
             anyhow::bail!("Время ожидания видео истекло");
         }
         Ok(image.map(|rgb| ColorImage::from_rgb(self.size, &rgb)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_wakes_on_frame_boundaries_and_retries_a_late_decoder() {
+        let mut elapsed = Duration::ZERO;
+        for frame in 1..=FPS {
+            let delay = frame_delay(frame, elapsed, 3.);
+            assert!((41..=42).contains(&delay.as_millis()));
+            elapsed += delay;
+        }
+        assert_eq!(elapsed, Duration::from_secs(1));
+        let ms = Duration::from_millis;
+        assert_eq!(frame_delay(3, ms(102), 3.), ms(23));
+        assert_eq!(frame_delay(3, ms(102), 0.11), ms(8));
+        assert_eq!(frame_delay(3, ms(126), 3.), ms(10));
+        assert_eq!(frame_delay(0, Duration::ZERO, 3.), ms(10));
     }
 }

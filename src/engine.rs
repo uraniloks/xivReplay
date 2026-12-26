@@ -5,7 +5,7 @@ use crate::{
 use anyhow::{Context, Result};
 #[path = "capture_backend.rs"]
 mod capture_backend;
-use capture_backend::{Backend, Source};
+use capture_backend::{AmdConversion, Backend, Source};
 use std::{
     collections::VecDeque,
     fs,
@@ -352,6 +352,15 @@ struct Recording {
     segments: Vec<Segment>,
     finishing: bool,
 }
+fn shader_error(log: &str) -> bool {
+    log.lines().any(|line| {
+        line.contains("xiv_nv12")
+            || line.contains("CreateSurfaceFromDX11Native() failed")
+            || line.contains("Could not create the texture")
+            || line.contains("Error opening encoder")
+    })
+}
+
 fn desktop_access_lost(log: &str) -> bool {
     log.lines()
         .any(|line| line.contains("ddagrab") && line.to_ascii_lowercase().contains("887a0026"))
@@ -403,8 +412,17 @@ enum Failure {
     Video,
 }
 impl Failure {
-    // A blocked FFmpeg input can happen while switching games. It does not
-    // imply that the desktop API failed. Only a DXGI error overrides this.
+    // The audio socket can close before try_wait observes a failed video
+    // worker. Preserve the actual cause when the driver reported one.
+    fn classify(self, lost: bool, conversion: AmdConversion, log: &str) -> Self {
+        if lost || (conversion == AmdConversion::Shader && shader_error(log)) {
+            Self::Video
+        } else {
+            self
+        }
+    }
+
+    // An audio timeout alone does not imply the desktop API failed.
     fn change_video(self, access_lost: bool) -> bool {
         self == Self::Video || access_lost
     }
@@ -668,7 +686,7 @@ impl Session {
         levels: Arc<Levels>,
         monitor: crate::monitors::Monitor,
         backend: Backend,
-        source: Source,
+        mut source: Source,
     ) -> Result<Self> {
         if config.window_mode {
             config
@@ -709,56 +727,84 @@ impl Session {
         let audio = Audio::start(&config, levels)?;
         let pairs = Audio::pairs(&config);
         fs::create_dir_all(&root)?;
-        let log = fs::File::create(root.join("ffmpeg.log"))?;
-        let mut cmd = config::command("ffmpeg.exe");
-        cmd.current_dir(&root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(log);
-        cmd.args(["-hide_banner", "-loglevel", "warning", "-y"])
-            .args([
-                "-probesize",
-                "32",
-                "-analyzeduration",
-                "0",
-                "-f",
-                "f32le",
-                "-ar",
-                "48000",
-                "-ac",
-            ])
-            .arg((pairs * 2).to_string())
-            .arg("-i")
-            .arg(&audio.address);
-        // A live desktop source and packet-driven audio must not share the
-        // same filter graph. An audio read would also stall DXGI acquisition.
-        #[cfg(not(test))]
-        let video = backend.video(&mut cmd, &monitor, &config, source);
-        #[cfg(test)]
-        let video = if synthetic {
-            // Keep the entire transport, muxing and recovery path real. Never
-            // open an actual desktop capture input in the fault injection test.
-            assert!(!source.gdi && backend != Backend::GdiCpu);
-            assert!(!config.desktop_on && !config.mic_on);
-            format!(
-                "testsrc2=s=640x360:r={},realtime,format=nv12[v]",
-                backend.fps(config.fps)
-            )
-        } else {
-            backend.video(&mut cmd, &monitor, &config, source)
+        source.select_conversion(backend, &monitor, &config);
+        let spawn = |mut cmd: std::process::Command, source: Source| -> std::io::Result<Child> {
+            let log = fs::File::create(root.join("ffmpeg.log"))?;
+            cmd.current_dir(&root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(log);
+            cmd.args(["-hide_banner", "-loglevel", "warning", "-y"])
+                .args([
+                    "-probesize",
+                    "32",
+                    "-analyzeduration",
+                    "0",
+                    "-f",
+                    "f32le",
+                    "-ar",
+                    "48000",
+                    "-ac",
+                ])
+                .arg((pairs * 2).to_string())
+                .arg("-i")
+                .arg(&audio.address);
+            // A live desktop source and packet-driven audio must not share the
+            // same filter graph. An audio read would also stall DXGI acquisition.
+            #[cfg(not(test))]
+            let video = backend.video(&mut cmd, &monitor, &config, source);
+            #[cfg(test)]
+            let video = if synthetic {
+                // Keep the entire transport, muxing and recovery path real. Never
+                // open an actual desktop capture input in the fault injection test.
+                assert!(!source.gdi && backend != Backend::GdiCpu);
+                assert!(!config.desktop_on && !config.mic_on);
+                backend.direct_filter_threads(&mut cmd);
+                let fps = backend.fps(config.fps);
+                if backend == Backend::Amd {
+                    let (flags, filter) = if source.amd == AmdConversion::Shader {
+                        (",SHADER=1", "xiv_nv12")
+                    } else {
+                        ("", "vpp_amf=format=nv12")
+                    };
+                    cmd.arg("-init_hw_device")
+                        .arg(format!("d3d11va=cap:{}{flags}", monitor.adapter))
+                        .args(["-filter_hw_device", "cap"]);
+                    format!("testsrc2=s=640x360:r={fps},realtime,format=bgra,setparams=range=full:colorspace=gbr:color_primaries=bt709:color_trc=iec61966-2-1,hwupload,{filter}[v]")
+                } else {
+                    format!("testsrc2=s=640x360:r={fps},realtime,format=nv12[v]")
+                }
+            } else {
+                backend.video(&mut cmd, &monitor, &config, source)
+            };
+            cmd.arg("-filter_complex").arg(video);
+            map_mixes(&mut cmd, pairs);
+            cmd.args(["-stats_period", "0.1", "-progress", "pipe:1", "-nostats"]);
+            backend.encoder(&mut cmd, &config);
+            segment_args(&mut cmd);
+            cmd.spawn()
         };
-        cmd.arg("-filter_complex").arg(video);
-        map_mixes(&mut cmd, pairs);
-        cmd.args(["-stats_period", "0.1", "-progress", "pipe:1", "-nostats"]);
-        backend.encoder(&mut cmd, &config);
-        segment_args(&mut cmd);
-        let mut child = match cmd.spawn() {
-            Ok(child) => child,
-            Err(error) => {
-                let _ = fs::remove_dir_all(&root);
-                return Err(error).context(
-                    "Не удалось запустить FFmpeg. Нужен tools/ffmpeg.exe рядом с программой",
-                );
+        // A missing, quarantined or incompatible optional worker must not
+        // prevent recording. Reuse the same audio listener on spawn failure.
+        let accelerated = if source.amd == AmdConversion::Shader {
+            config::amd_capture_command().and_then(|cmd| spawn(cmd, source).ok())
+        } else {
+            None
+        };
+        let mut child = if let Some(child) = accelerated {
+            child
+        } else {
+            if source.amd == AmdConversion::Shader {
+                source.amd = AmdConversion::Stock;
+            }
+            match spawn(config::command("ffmpeg.exe"), source) {
+                Ok(child) => child,
+                Err(error) => {
+                    let _ = fs::remove_dir_all(&root);
+                    return Err(error).context(
+                        "Не удалось запустить FFmpeg. Нужен tools/ffmpeg.exe рядом с программой",
+                    );
+                }
             }
         };
         Ok(Self {
@@ -868,6 +914,9 @@ impl Session {
             // An exclusive fullscreen transition temporarily invalidates DXGI.
             // Reopen the same display with the same encoder after the mode settles.
             return true;
+        } else if self.source.amd == AmdConversion::Shader && !lost {
+            // Conversion failed. Keep AMF, FPS and the accumulated timeline.
+            self.source.amd = AmdConversion::Stock;
         } else if !self.frame_seen && !self.has_history() {
             // Only switch encoders before the first segment. An existing
             // recording must retain its resolution and encoder parameters.
@@ -1257,7 +1306,9 @@ impl Session {
     fn error_log(&self) -> String {
         let text = fs::read_to_string(self.root.join("ffmpeg.log")).unwrap_or_default();
         // FFmpeg can append more than 12 shutdown messages after access loss.
-        if desktop_access_lost(&text) {
+        if desktop_access_lost(&text)
+            || (self.source.amd == AmdConversion::Shader && shader_error(&text))
+        {
             return text;
         }
         text.lines()
@@ -1640,10 +1691,23 @@ impl Engine {
                                 s.root.join("ffmpeg.log"),
                                 config::data_dir().join("last-ffmpeg.log"),
                             );
-                            let kind = capture_failed.unwrap_or(Failure::Video);
+                            let kind = capture_failed.unwrap_or(Failure::Video).classify(
+                                lost,
+                                s.source.amd,
+                                &log,
+                            );
                             let repeated = s.faults.record(kind, lost, Instant::now());
+                            let reason = if lost {
+                                "Потерян доступ к монитору (DXGI 0x887A0026)"
+                            } else if kind == Failure::Video
+                                && capture_failed == Some(Failure::AudioPipe)
+                            {
+                                "Ошибка видеозахвата AMD"
+                            } else {
+                                &failure
+                            };
                             s.log_fault(&format!(
-                                "{failure} kind={kind:?} stalled_ms={stalled_ms} desktop={} mic={} unavailable={missing:?} ffmpeg={}",
+                                "{reason} kind={kind:?} stalled_ms={stalled_ms} desktop={} mic={} unavailable={missing:?} ffmpeg={}",
                                 s.config.desktop_on,
                                 s.config.mic_on,
                                 fault_detail(&log)
@@ -2196,6 +2260,141 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires AMD and xiv-amd-v1, synthetic video and silent audio"]
+    fn amd_conversion_failure_keeps_recording_and_two_track_replay() -> Result<()> {
+        let m = crate::monitors::enumerate()?
+            .into_iter()
+            .find(|m| m.vendor_id == 0x1002)
+            .context("AMD adapter required")?;
+        let root = config::data_dir().join("test").join(config::unique());
+        let cfg = Config {
+            adapter: m.adapter,
+            output: m.output,
+            desktop_on: false,
+            mic_on: false,
+            replay_two_tracks: true,
+            folder: root.to_string_lossy().into(),
+            ..Default::default()
+        };
+        let levels = Arc::new(Levels::default());
+        levels.synthetic_video.store(true, Ordering::Relaxed);
+        let mut s = Session::start(cfg, levels.clone())?;
+        assert_eq!(s.source.amd, AmdConversion::Shader);
+        let (tx, rx) = mpsc::channel();
+        let jobs = Arc::new(AtomicUsize::new(0));
+        s.toggle_record(&tx)?;
+        let wait = |s: &mut Session, additional: usize| -> Result<()> {
+            let count = s.closed.len() + additional;
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while s.closed.len() < count {
+                thread::sleep(Duration::from_millis(75));
+                s.ingest(&tx, &jobs)?;
+                anyhow::ensure!(
+                    s.child.try_wait()?.is_none() && Instant::now() < deadline,
+                    "No segments. {}",
+                    s.error_log()
+                );
+            }
+            Ok(())
+        };
+        wait(&mut s, 2)?;
+        let prior = s.status().buffered;
+        // Only kill our synthetic child. No real desktop or audio source.
+        s.child.kill()?;
+        s.child.wait()?;
+        s.suspend(&tx, &jobs)?;
+        assert!(s.recover_video(false, false));
+        assert_eq!(s.backend, Backend::Amd);
+        assert_eq!(s.source.amd, AmdConversion::Stock);
+        s.reconnect(levels)?;
+        assert_eq!(s.source.amd, AmdConversion::Stock);
+        assert!(s.status().buffered >= prior && s.status().recording);
+        wait(&mut s, 2)?;
+        assert!(s.status().buffered > prior + 2.);
+        s.request_replay()?;
+        s.finish(&tx, &jobs);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut seen = [false; 2];
+        while seen != [true, true] {
+            anyhow::ensure!(Instant::now() < deadline, "Missing saved file");
+            let path = match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(Event::Error(e)) => anyhow::bail!("{e}"),
+                Ok(Event::Saved(path)) => path,
+                _ => continue,
+            };
+            let replay = path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("Replay-");
+            let probe = config::command("ffprobe.exe")
+                .args(["-v", "error", "-show_streams", "-of", "json"])
+                .arg(&path)
+                .output()?;
+            let info: serde_json::Value = serde_json::from_slice(&probe.stdout)?;
+            let streams = info["streams"].as_array().context("missing streams")?;
+            assert_eq!(streams.len(), if replay { 3 } else { 2 });
+            let duration = streams[0]["duration"]
+                .as_str()
+                .context("missing video")?
+                .parse::<f64>()?;
+            assert!(duration > prior + 2.);
+            for audio in &streams[1..] {
+                assert_eq!(audio["codec_name"], "aac");
+                let seconds = audio["duration"]
+                    .as_str()
+                    .context("missing audio")?
+                    .parse::<f64>()?;
+                assert!((duration - seconds).abs() < 0.18);
+            }
+            let check = config::command("ffmpeg.exe")
+                .args(["-v", "error", "-xerror", "-i"])
+                .arg(&path)
+                .args(["-map", "0", "-f", "null", "-"])
+                .output()?;
+            anyhow::ensure!(
+                check.status.success(),
+                "{}",
+                String::from_utf8_lossy(&check.stderr)
+            );
+            println!(
+                "{} {:.3}s with {} audio track(s)",
+                path.display(),
+                duration,
+                streams.len() - 1
+            );
+            seen[usize::from(replay)] = true;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn distinguish_shader_failure_from_audio_timeout_or_display_loss() {
+        let dxgi = "[Parsed_ddagrab_0] AcquireNextFrame failed: 887a0026";
+        assert_eq!(
+            Failure::AudioPipe.classify(desktop_access_lost(dxgi), AmdConversion::Stock, dxgi),
+            Failure::Video
+        );
+        let shader = "[Parsed_xiv_nv12_1] D3D11 texture view: 80070057";
+        assert_eq!(
+            Failure::AudioPipe.classify(false, AmdConversion::Shader, shader),
+            Failure::Video
+        );
+        assert_eq!(
+            Failure::AudioPipe.classify(false, AmdConversion::Shader, "Connection reset"),
+            Failure::AudioPipe
+        );
+        assert!(shader_error(
+            "[Parsed_xiv_nv12_1] D3D11 texture view: 80070057"
+        ));
+        assert!(shader_error("Could not create the texture (80070057)"));
+        assert!(!shader_error("FFmpeg не принял аудиоданные за 5 секунд"));
+        assert!(!shader_error(
+            "[Parsed_ddagrab_0] AcquireNextFrame failed: 887a0026"
+        ));
+    }
+
+    #[test]
     #[ignore = "accelerated 20 minute buffer with synthetic video, no screen or microphone"]
     fn twenty_minutes_of_segments_keep_the_last_ten() -> Result<()> {
         let m = crate::monitors::enumerate()?.remove(0);
@@ -2557,6 +2756,8 @@ mod tests {
                     "-filter_complex",
                     "color=s=128x72:r=30:d=7[v]",
                 ]);
+                // Exercise the same filter thread limits with every mix layout.
+                Backend::Amd.direct_filter_threads(&mut cmd);
                 map_mixes(&mut cmd, pairs);
                 Backend::DesktopCpu.encoder(&mut cmd, &cfg);
                 segment_args(&mut cmd);
@@ -2630,11 +2831,12 @@ mod tests {
                 src,
                 Source {
                     size: (960, 540),
-                    gdi: false,
+                    ..src
                 },
                 Source {
                     size: (960, 540),
                     gdi: true,
+                    ..src
                 },
             ] {
                 let mut cmd = config::command("ffmpeg.exe");
@@ -3087,19 +3289,40 @@ mod tests {
     #[test]
     #[ignore = "requires a Windows desktop and 7 minutes of capture"]
     fn long_recording_restores_cadence_after_audio_stall() -> Result<()> {
+        check_long_recording(false)
+    }
+
+    #[test]
+    #[ignore = "7 minutes of synthetic frames and silent PCM, no desktop or microphone"]
+    fn synthetic_long_recording_after_stall() -> Result<()> {
+        check_long_recording(true)
+    }
+
+    fn check_long_recording(synthetic: bool) -> Result<()> {
         let root = config::data_dir().join("test").join(config::unique());
-        let cfg = Config {
+        let mut cfg = Config {
             seconds: 300,
             replay_music_duck: true,
             folder: root.to_string_lossy().to_string(),
             ..Config::default()
         };
         let levels = Arc::new(Levels::default());
+        if synthetic {
+            let monitor = crate::monitors::enumerate()?.remove(0);
+            cfg.adapter = monitor.adapter;
+            cfg.output = monitor.output;
+            cfg.quality = crate::quality::Quality::Custom;
+            cfg.mbps = 3;
+            cfg.mic_on = false;
+            cfg.desktop_on = false;
+            cfg.replay_two_tracks = true;
+            levels.synthetic_video.store(true, Ordering::Relaxed);
+        }
         levels.set(0.8, 0.8);
         let mut session = Session::start(cfg, levels.clone())?;
         let (tx, rx) = mpsc::channel();
         let jobs = Arc::new(AtomicUsize::new(0));
-        session.buffering = false;
+        session.buffering = synthetic;
         session.toggle_record(&tx)?;
         let start = Instant::now();
         let mut baseline = None;
@@ -3126,6 +3349,9 @@ mod tests {
                 );
                 if secs >= 375 && baseline.is_none() {
                     baseline = Some((frames, dup));
+                    if synthetic {
+                        session.request_replay()?;
+                    }
                 }
                 if secs >= 420 {
                     let (prior, repeats) = baseline.context("Missing recovery stats")?;
@@ -3142,9 +3368,14 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(100));
         }
+        if synthetic {
+            assert!((299.0..=302.1).contains(&session.status().buffered));
+        }
         session.finish(&tx, &jobs);
         let deadline = Instant::now() + Duration::from_secs(180);
-        loop {
+        let mut saved_replay = !synthetic;
+        let mut saved_recording = false;
+        while !saved_replay || !saved_recording {
             match rx.recv_timeout(Duration::from_millis(300)) {
                 Ok(Event::Error(e)) => anyhow::bail!("{e}"),
                 Ok(Event::Saved(file)) => {
@@ -3161,11 +3392,26 @@ mod tests {
                     };
                     let (v, a) = (duration(0)?, duration(1)?);
                     println!("Saved {}, video {v}, audio {a}", file.display());
-                    anyhow::ensure!(
-                        (425.0..435.0).contains(&v) && (v - a).abs() < 0.2,
-                        "A/V mismatch"
-                    );
-                    break;
+                    if file
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("Replay-")
+                    {
+                        anyhow::ensure!(
+                            (299.0..302.5).contains(&v)
+                                && (v - a).abs() < 0.2
+                                && (v - duration(2)?).abs() < 0.2,
+                            "Replay A/V mismatch"
+                        );
+                        saved_replay = true;
+                    } else {
+                        anyhow::ensure!(
+                            (425.0..435.0).contains(&v) && (v - a).abs() < 0.2,
+                            "Recording A/V mismatch"
+                        );
+                        saved_recording = true;
+                    }
                 }
                 _ => {}
             }
@@ -3259,7 +3505,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a Windows desktop and hardware video encoder"]
+    #[ignore = "requires a hardware video encoder, synthetic frames and silent PCM"]
     fn encoder_startup_failure_falls_back_and_keeps_recording() -> Result<()> {
         let monitor = crate::monitors::enumerate()?.remove(0);
         anyhow::ensure!(
@@ -3275,14 +3521,29 @@ mod tests {
             folder: folder.to_string_lossy().into_owned(),
             ..Config::default()
         };
-        let engine = Engine::start(Arc::new(Levels::default()));
+        let levels = Arc::new(Levels::default());
+        levels.synthetic_video.store(true, Ordering::Relaxed);
+        let mut source = Source::new(&monitor, &cfg);
+        source.select_conversion(Backend::for_vendor(monitor.vendor_id), &monitor, &cfg);
+        let stock_amd =
+            source.amd == AmdConversion::Shader && config::amd_capture_command().is_some();
+        let engine = Engine::start(levels);
         engine.commands.send(Command::Record(cfg.clone()))?;
         engine.commands.send(Command::SimulateEncoderFailure)?;
         let deadline = Instant::now() + Duration::from_secs(15);
+        let mut saw_recovery = false;
         loop {
             let status = engine.status();
-            if [Backend::DesktopCpu.label(), Backend::NvidiaNv12.label()]
-                .contains(&status.encoder_label)
+            saw_recovery |= status.recovering;
+            let expected = if stock_amd {
+                status.encoder_label == Backend::Amd.label()
+            } else {
+                [Backend::DesktopCpu.label(), Backend::NvidiaNv12.label()]
+                    .contains(&status.encoder_label)
+            };
+            if expected
+                && saw_recovery
+                && !status.recovering
                 && status.recording
                 && !status.connecting
             {
@@ -3294,7 +3555,7 @@ mod tests {
             }
             anyhow::ensure!(
                 Instant::now() < deadline,
-                "CPU fallback did not keep the recording"
+                "Encoder fallback did not keep the recording"
             );
         }
         engine.commands.send(Command::Record(cfg))?;
@@ -3315,7 +3576,7 @@ mod tests {
                 Ok(Event::Error(error)) => anyhow::bail!("{error}"),
                 _ => {}
             }
-            anyhow::ensure!(Instant::now() < deadline, "CPU fallback clip timed out");
+            anyhow::ensure!(Instant::now() < deadline, "Encoder fallback clip timed out");
         }
     }
 

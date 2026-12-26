@@ -4,6 +4,28 @@ use super::*;
 use egui::epaint::{ImageData, Primitive};
 use std::collections::HashMap;
 
+#[test]
+fn preview_reuses_texture_without_overwriting_gallery_cover() {
+    let ctx = egui::Context::default();
+    let image = |size| ColorImage::filled(size, Color32::BLUE);
+    let cover = texture(&ctx, image([352, 198]));
+    let mut current = Some(cover.clone());
+    preview_frame(&ctx, &mut current, image([768, 432]));
+    let id = current.as_ref().unwrap().id();
+    assert_ne!(id, cover.id());
+    assert_eq!(cover.size(), [352, 198]);
+    let _ = ctx.tex_manager().write().take_delta();
+    preview_frame(&ctx, &mut current, image([768, 432]));
+    let delta = ctx.tex_manager().write().take_delta();
+    assert_eq!(delta.set.len(), 1);
+    assert_eq!(delta.set[0].0, id);
+    assert_eq!(delta.set[0].1.pos, Some([0, 0]));
+    assert!(delta.free.is_empty());
+    preview_frame(&ctx, &mut current, image([1280, 720]));
+    assert_ne!(current.as_ref().unwrap().id(), id);
+    assert_eq!(cover.size(), [352, 198]);
+}
+
 fn raster(ctx: &egui::Context, out: egui::FullOutput, w: usize, h: usize, name: &str) {
     let mut textures = HashMap::<_, ColorImage>::new();
     for (id, delta) in out.textures_delta.set {

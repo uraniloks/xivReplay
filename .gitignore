@@ -2,6 +2,8 @@
 /target/
 /dist/
 /tools/*.exe
+/tools/xiv-amd-v*-source.tar.xz
+/tools/xiv-amd-v*-notice.txt
 /vendor/eframe/.cargo-ok
 /vendor/eframe/.cargo_vcs_info.json
 /vendor/eframe/Cargo.lock

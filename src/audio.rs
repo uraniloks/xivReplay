@@ -499,6 +499,11 @@ impl Inputs {
             missing: AtomicU32::new(0),
             notices: Mutex::new(rx),
         });
+        // Disabled sources cannot reconnect during this session. Keep the
+        // normal PCM clock, but don't start a device watcher just for silence.
+        if !cfg.desktop_on && !cfg.mic_on {
+            return Ok(inputs);
+        }
         let mut state = inputs.clone();
         thread::Builder::new()
             .name("replay-inputs".into())
@@ -643,7 +648,12 @@ pub(crate) fn write_mixes(
         None => desktop.map(|x| (x + voice).clamp(-1., 1.)),
     };
     if duck {
-        write(replay(mic));
+        // Without a connected player both pairs have exactly the same mix.
+        write(if split.is_some() {
+            replay(mic)
+        } else {
+            ordinary
+        });
     }
     if dual {
         write(replay(0.));
@@ -758,14 +768,20 @@ impl Audio {
                         }
                         break;
                     }
-                    active
-                        .desktop
-                        .lock()
-                        .unwrap()
-                        .read(&mut desktop_frames, now);
-                    active.mic.lock().unwrap().read(&mut mic_frames, now);
-                    for (mono, [left, right]) in mic_frame.iter_mut().zip(mic_frames) {
-                        *mono = (left + right) * 0.5;
+                    // Disabled inputs stay zero for the lifetime of this mixer.
+                    // A missing or muted device is different: keep draining it.
+                    if cfg.desktop_on {
+                        active
+                            .desktop
+                            .lock()
+                            .unwrap()
+                            .read(&mut desktop_frames, now);
+                    }
+                    if cfg.mic_on {
+                        active.mic.lock().unwrap().read(&mut mic_frames, now);
+                        for (mono, [left, right]) in mic_frame.iter_mut().zip(&mic_frames) {
+                            *mono = (left + right) * 0.5;
+                        }
                     }
                     let mut replay = split.as_mut().and_then(|capture| capture.block(now));
                     let mic_voice = denoiser.process(
@@ -805,29 +821,31 @@ impl Audio {
                             | (u32::from(gain_to < 0.99 && music_hold > 0) << 3);
                         levels.duck_status.store(flags, Ordering::Relaxed);
                     }
-                    let (mut dp, mut mp) = (0.0f32, 0.0f32);
-                    for (i, frame) in bytes.chunks_exact_mut(frame_bytes).enumerate() {
-                        let mv = mic_frame[i] * mg;
-                        mp = mp.max(mv.abs());
-                        let desktop = desktop_frames[i].map(|x| x * dg);
-                        dp = dp.max(desktop[0].abs()).max(desktop[1].abs());
-                        let gain =
-                            gain_from + (gain_to - gain_from) * (i + 1) as f32 / BLOCK as f32;
-                        let split = replay
-                            .as_ref()
-                            .map(|block| (block.other[i], block.music[i], gain, dg));
-                        write_mixes(
-                            frame,
-                            desktop,
-                            mv,
-                            split,
-                            separate_replay,
-                            cfg.replay_two_tracks,
-                        );
-                    }
-                    for (meter, peak) in [(&levels.desktop_peak, dp), (&levels.mic_peak, mp)] {
-                        let previous = f32::from_bits(meter.load(Ordering::Relaxed));
-                        meter.store(peak.max(previous * 0.93).to_bits(), Ordering::Relaxed);
+                    if cfg.mic_on || cfg.desktop_on {
+                        let (mut dp, mut mp) = (0.0f32, 0.0f32);
+                        for (i, frame) in bytes.chunks_exact_mut(frame_bytes).enumerate() {
+                            let mv = mic_frame[i] * mg;
+                            mp = mp.max(mv.abs());
+                            let desktop = desktop_frames[i].map(|x| x * dg);
+                            dp = dp.max(desktop[0].abs()).max(desktop[1].abs());
+                            let split = replay.as_ref().map(|block| {
+                                let gain = gain_from
+                                    + (gain_to - gain_from) * (i + 1) as f32 / BLOCK as f32;
+                                (block.other[i], block.music[i], gain, dg)
+                            });
+                            write_mixes(
+                                frame,
+                                desktop,
+                                mv,
+                                split,
+                                separate_replay,
+                                cfg.replay_two_tracks,
+                            );
+                        }
+                        for (meter, peak) in [(&levels.desktop_peak, dp), (&levels.mic_peak, mp)] {
+                            let previous = f32::from_bits(meter.load(Ordering::Relaxed));
+                            meter.store(peak.max(previous * 0.93).to_bits(), Ordering::Relaxed);
+                        }
                     }
                     if let Err(e) = write_pcm(&mut socket, bytes, &flag) {
                         if !flag.load(Ordering::Relaxed) {
@@ -870,6 +888,39 @@ impl Drop for Audio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disabled_inputs_send_silent_blocks_without_a_device_worker() -> Result<()> {
+        use std::{io::Read, net::TcpStream};
+        for dual in [false, true] {
+            let cfg = Config {
+                desktop_on: false,
+                mic_on: false,
+                replay_music_duck: true,
+                replay_two_tracks: dual,
+                ..Default::default()
+            };
+            let levels = Arc::new(Levels::default());
+            let inputs = levels.inputs(&cfg)?;
+            assert_eq!(Arc::strong_count(&inputs), 1);
+            let audio = Audio::start(&cfg, levels)?;
+            let address = audio
+                .address
+                .strip_prefix("tcp://")
+                .unwrap()
+                .split('?')
+                .next()
+                .unwrap();
+            let mut reader = TcpStream::connect(address)?;
+            reader.set_read_timeout(Some(Duration::from_secs(3)))?;
+            let mut bytes = vec![1; 3 * BLOCK * 8 * if dual { 2 } else { 1 }];
+            reader.read_exact(&mut bytes)?;
+            assert!(bytes.iter().all(|&b| b == 0));
+            assert_eq!(audio.unavailable(), (false, false));
+            assert!(audio.errors.try_recv().is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn preview_reuses_inputs_then_releases_them_without_ui_updates() -> Result<()> {

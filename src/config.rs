@@ -284,7 +284,22 @@ pub fn tool(name: &str) -> PathBuf {
     PathBuf::from(name)
 }
 pub fn command(name: &str) -> Command {
-    let mut c = Command::new(tool(name));
+    hidden_command(&tool(name))
+}
+
+// Only run the versioned worker shipped beside the application. In
+// particular, do not search PATH or the working directory for this optional exe.
+pub fn amd_capture_command() -> Option<Command> {
+    #[cfg(test)]
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    #[cfg(not(test))]
+    let base = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let worker = base.join("tools").join("xiv-amd-v1.exe");
+    worker.is_file().then(|| hidden_command(&worker))
+}
+
+fn hidden_command(path: &Path) -> Command {
+    let mut c = Command::new(path);
     c.creation_flags(0x08000000); // CREATE_NO_WINDOW
     c
 }

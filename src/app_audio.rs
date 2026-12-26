@@ -106,12 +106,14 @@ impl ProcessLoopback {
                 self.staged.clear();
             }
             let received = received as usize;
-            if info.flags.silent {
-                self.packet[..received * 8].fill(0);
-            }
             let keep = received.min(MAX_QUEUED);
             let excess = (self.staged.len() + keep).saturating_sub(MAX_QUEUED);
             self.staged.drain(..excess);
+            if info.flags.silent {
+                // Preserve the packet's duration without converting 2x zero PCM.
+                self.staged.resize(self.staged.len() + keep, [0.; 2]);
+                continue;
+            }
             self.staged.extend(
                 self.packet[(received - keep) * 8..received * 8]
                     .as_chunks::<8>()
@@ -144,19 +146,40 @@ impl Drop for ProcessLoopback {
 
 use crate::config::Player;
 
+// Process32NextW supplies UTF-16. Compare common ASCII executable names
+// directly in that buffer instead of allocating two strings per process.
+fn ascii_exe(name: &[u16], exe: &str) -> bool {
+    name.len() == exe.len()
+        && exe.bytes().zip(name).all(|(expected, &actual)| {
+            u8::try_from(actual).is_ok_and(|c| c.eq_ignore_ascii_case(&expected))
+        })
+}
+
 fn player_name(name: &[u16]) -> Option<Player> {
     if !(11..=20).contains(&name.len()) {
         return None;
     }
+    if name[0] < 128 {
+        return match (name[0] as u8).to_ascii_lowercase() {
+            b's' if ascii_exe(name, "spotify.exe") => Some(Player::Spotify),
+            b'y' if [
+                "yandex music.exe",
+                "yandexmusic.exe",
+                "yandex-music.exe",
+                "yandex.music.exe",
+            ]
+            .iter()
+            .any(|exe| ascii_exe(name, exe)) =>
+            {
+                Some(Player::Yandex)
+            }
+            _ => None,
+        };
+    }
     match String::from_utf16_lossy(name).to_lowercase().as_str() {
-        "spotify.exe" => Some(Player::Spotify),
-        "яндекс музыка.exe"
-        | "яндекс.музыка.exe"
-        | "яндексмузыка.exe"
-        | "yandex music.exe"
-        | "yandexmusic.exe"
-        | "yandex-music.exe"
-        | "yandex.music.exe" => Some(Player::Yandex),
+        "яндекс музыка.exe" | "яндекс.музыка.exe" | "яндексмузыка.exe" => {
+            Some(Player::Yandex)
+        }
         _ => None,
     }
 }
@@ -193,16 +216,14 @@ pub const VOICE_APPS: &[(&str, &str)] = &[
 fn voice_priority(name: &[u16], selected: Option<&str>) -> Option<usize> {
     if let Some(exe) = selected {
         let exe = exe.trim();
+        if exe.is_ascii() && name.iter().all(|&c| c < 128) {
+            return (!exe.is_empty() && ascii_exe(name, exe)).then_some(0);
+        }
         return (!exe.is_empty()
             && String::from_utf16_lossy(name).to_lowercase() == exe.to_lowercase())
         .then_some(0);
     }
-    VOICE_APPS.iter().position(|(_, exe)| {
-        exe.len() == name.len()
-            && exe.bytes().zip(name).all(|(expected, &actual)| {
-                u8::try_from(actual).is_ok_and(|c| c.eq_ignore_ascii_case(&expected))
-            })
-    })
+    VOICE_APPS.iter().position(|(_, exe)| ascii_exe(name, exe))
 }
 
 fn find_roots(player: Player, selected: Option<&str>) -> Result<Sources> {
@@ -605,6 +626,9 @@ mod tests {
         assert!(detect("Discord.exe", Some("vesktop.exe")).is_none());
         assert!(detect("MyClient.exe", Some(" myclient.EXE ")).is_some());
         assert!(detect("other.exe", Some("myclient.exe")).is_none());
+        assert_eq!(detect("Голос.exe", Some(" ГОЛОС.EXE ")), Some(0));
+        assert_eq!(detect("Discord.exe", Some("  ")), None);
+        assert_eq!(detect("Discord.exe.bak", Some("discord.exe")), None);
     }
 
     #[test]
@@ -637,6 +661,9 @@ mod tests {
             "ЯНДЕКС.МУЗЫКА.EXE",
             "Yandex Music.exe",
             "YandexMusic.exe",
+            "YANDEX-MUSIC.EXE",
+            "yandex.music.exe",
+            "ЯндексМузыка.exe",
         ] {
             assert_eq!(detect(exe), Some(Player::Yandex));
         }

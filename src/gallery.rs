@@ -37,6 +37,15 @@ fn poll<T>(rx: &mut Option<Reply<T>>) -> Option<Result<T, String>> {
 fn texture(ctx: &egui::Context, image: ColorImage) -> TextureHandle {
     ctx.load_texture("clip", image, TextureOptions::LINEAR)
 }
+fn preview_frame(ctx: &egui::Context, current: &mut Option<TextureHandle>, image: ColorImage) {
+    // Same-size uploads can reuse the existing GPU storage. A size change
+    // also detaches the editor from the gallery's shared 352x198 cover.
+    if let Some(tex) = current.as_mut().filter(|tex| tex.size() == image.size) {
+        tex.set_partial([0, 0], image, TextureOptions::LINEAR);
+    } else {
+        *current = Some(texture(ctx, image));
+    }
+}
 fn paint_image(ui: &egui::Ui, tex: &TextureHandle, rect: Rect, radius: u8) {
     egui::Image::new(tex)
         .corner_radius(radius)
@@ -792,11 +801,7 @@ impl Editor {
             match p.tick(&mut self.cursor) {
                 Ok(img) => {
                     if let Some(img) = img {
-                        if let Some(tex) = self.image.as_mut() {
-                            tex.set(img, TextureOptions::LINEAR);
-                        } else {
-                            self.image = Some(texture(ctx, img));
-                        }
+                        preview_frame(ctx, &mut self.image, img);
                     }
                     if p.silent {
                         self.warning =
@@ -811,13 +816,22 @@ impl Editor {
                     self.stop();
                 }
             }
-            ctx.request_repaint_after(Duration::from_millis(16));
+            if let Some(player) = &self.player {
+                // egui subtracts predicted_dt from requested delays. The player
+                // already supplies a deadline; don't poll before that frame.
+                let lead =
+                    ctx.input(|i| Duration::try_from_secs_f32(i.predicted_dt).unwrap_or_default());
+                ctx.request_repaint_after(player.next_tick() + lead);
+            } else {
+                // stop() can queue a higher-resolution still at the end.
+                ctx.request_repaint();
+            }
             return;
         }
         if let Some(result) = poll(&mut self.preview) {
             match result {
                 Ok((at, img)) if (self.cursor - at).abs() < 0.0001 => {
-                    self.image = Some(texture(ctx, img))
+                    preview_frame(ctx, &mut self.image, img)
                 }
                 Err(e) if self.seek.is_none() => self.warning = Some(e),
                 _ => {}

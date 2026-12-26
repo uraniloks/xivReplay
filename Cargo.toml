@@ -1,6 +1,6 @@
 [package]
 name = "xivreplay"
-version = "0.10.3"
+version = "0.10.4"
 edition = "2021"
 license = "MIT"
 

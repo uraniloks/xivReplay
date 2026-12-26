@@ -14,11 +14,21 @@ pub(super) enum Backend {
     GdiCpu,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum AmdConversion {
+    #[default]
+    Auto,
+    Shader,
+    // Keep using the stock worker for this session after a driver failure.
+    Stock,
+}
+
 // Keep the encoded frame size constant across full-screen mode changes and restarts.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Source {
     pub size: (i32, i32),
     pub gdi: bool,
+    pub amd: AmdConversion,
 }
 impl Source {
     pub fn new(m: &Monitor, cfg: &Config) -> Self {
@@ -31,10 +41,40 @@ impl Source {
         Self {
             size: (w.max(2) & !1, h.max(2) & !1),
             gdi: false,
+            amd: AmdConversion::Auto,
         }
+    }
+
+    pub fn select_conversion(&mut self, backend: Backend, m: &Monitor, cfg: &Config) {
+        if self.amd == AmdConversion::Stock {
+            return;
+        }
+        let [l, t, r, b] = m.rect;
+        // Re-evaluate the size on every reconnect. If a game switches display
+        // modes, use the regular scaling graph until the original size returns.
+        self.amd = if backend == Backend::Amd
+            && m.vendor_id == 0x1002
+            && !cfg.window_mode
+            && !self.gdi
+            && self.size == (r - l, b - t)
+            && (self.size.0 | self.size.1) & 1 == 0
+        {
+            AmdConversion::Shader
+        } else {
+            AmdConversion::Auto
+        };
     }
 }
 impl Backend {
+    // The direct GPU paths have no CPU video scaling. A pool per filter
+    // graph (one worker per logical core) is wasted on routing audio and
+    // GPU surfaces. Leave the encoder and any CPU conversion paths alone.
+    pub(super) fn direct_filter_threads(self, cmd: &mut Command) {
+        if matches!(self, Self::Amd | Self::Nvidia) {
+            cmd.args(["-filter_complex_threads", "1", "-filter_threads", "1"]);
+        }
+    }
+
     pub(super) fn select(preference: Encoder, vendor: u32) -> Self {
         match preference {
             Encoder::Auto => Self::for_vendor(vendor),
@@ -106,6 +146,7 @@ impl Backend {
         if self == Self::NvidiaNv12 {
             cmd.args(["-init_hw_device", "cuda=enc:0"]);
         }
+        let shader = source.amd == AmdConversion::Shader;
         let source = if gdi {
             cmd.args([
                 "-f",
@@ -134,8 +175,9 @@ impl Backend {
             }
             "[1:v]".to_owned()
         } else {
+            let flags = if shader { ",SHADER=1" } else { "" };
             cmd.arg("-init_hw_device")
-                .arg(format!("d3d11va=cap:{}", monitor.adapter))
+                .arg(format!("d3d11va=cap:{}{flags}", monitor.adapter))
                 .args(["-filter_hw_device", "cap"]);
             if cfg.window_mode {
                 let hwnd = cfg.window.as_ref().expect("checked window").hwnd;
@@ -167,7 +209,9 @@ impl Backend {
             };
             return format!("{input}{fit}{output}[v]");
         }
+        self.direct_filter_threads(cmd);
         let filter = match self {
+            Self::Amd if shader => "xiv_nv12",
             Self::Amd => "vpp_amf=format=nv12",
             Self::Nvidia => return format!("{source}[v]"),
             Self::Intel | Self::NvidiaNv12 => {
@@ -288,6 +332,66 @@ mod tests {
     }
 
     #[test]
+    fn amd_shader_only_runs_on_the_original_desktop_size_and_adapter() {
+        let mut cfg = Config::default();
+        let mut m = Monitor {
+            adapter: 2,
+            output: 1,
+            rect: [-1366, 0, 0, 768],
+            vendor_id: 0x1002,
+            label: String::new(),
+        };
+        let mut src = Source::new(&m, &cfg);
+        for backend in [
+            Backend::Intel,
+            Backend::Nvidia,
+            Backend::NvidiaNv12,
+            Backend::DesktopCpu,
+            Backend::GdiCpu,
+        ] {
+            src.select_conversion(backend, &m, &cfg);
+            assert_eq!(src.amd, AmdConversion::Auto);
+        }
+        src.select_conversion(Backend::Amd, &m, &cfg);
+        assert_eq!(src.amd, AmdConversion::Shader);
+        let mut cmd = Command::new("xiv-amd-v1");
+        let graph = Backend::Amd.video(&mut cmd, &m, &cfg, src);
+        assert!(graph.starts_with("ddagrab=output_idx=1:"));
+        assert!(graph.contains("draw_mouse=1"));
+        assert!(graph.ends_with(",xiv_nv12[v]"));
+        assert!(!graph.contains("hwdownload"));
+        assert!(cmd.get_args().any(|arg| arg == "d3d11va=cap:2,SHADER=1"));
+
+        cfg.window_mode = true;
+        src.select_conversion(Backend::Amd, &m, &cfg);
+        assert_eq!(src.amd, AmdConversion::Auto);
+        cfg.window_mode = false;
+        src.gdi = true;
+        src.select_conversion(Backend::Amd, &m, &cfg);
+        assert_eq!(src.amd, AmdConversion::Auto);
+        src.gdi = false;
+        m.rect[0] = -1280;
+        src.select_conversion(Backend::Amd, &m, &cfg);
+        assert_eq!(src.amd, AmdConversion::Auto);
+        m.rect[0] = -1366;
+        src.select_conversion(Backend::Amd, &m, &cfg);
+        assert_eq!(src.amd, AmdConversion::Shader);
+        m.vendor_id = 0x10de;
+        src.select_conversion(Backend::Amd, &m, &cfg);
+        assert_eq!(src.amd, AmdConversion::Auto);
+        m.vendor_id = 0x1002;
+        src.amd = AmdConversion::Stock;
+        src.select_conversion(Backend::Amd, &m, &cfg);
+        assert_eq!(src.amd, AmdConversion::Stock);
+        let mut cmd = Command::new("ffmpeg");
+        let legacy = Backend::Amd.video(&mut cmd, &m, &cfg, src);
+        assert!(legacy.ends_with(",vpp_amf=format=nv12[v]"));
+        assert!(!cmd
+            .get_args()
+            .any(|arg| arg.to_string_lossy().contains("SHADER=")));
+    }
+
+    #[test]
     fn default_screen_capture_avoids_wgc_even_on_resize_or_fallback() {
         let cfg = Config::default();
         let m = Monitor {
@@ -308,10 +412,25 @@ mod tests {
             for gdi in [false, true] {
                 for size in [(1920, 1080), (1280, 1024)] {
                     let mut cmd = Command::new("ffmpeg");
-                    let graph = backend.video(&mut cmd, &m, &cfg, Source { size, gdi });
+                    let graph = backend.video(
+                        &mut cmd,
+                        &m,
+                        &cfg,
+                        Source {
+                            size,
+                            gdi,
+                            amd: AmdConversion::Auto,
+                        },
+                    );
                     assert!(!graph.contains("gfxcapture"));
+                    let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+                    let direct = matches!(backend, Backend::Amd | Backend::Nvidia)
+                        && !gdi
+                        && size == (1920, 1080);
+                    for flag in ["-filter_threads", "-filter_complex_threads"] {
+                        assert_eq!(args.windows(2).any(|p| p == [flag, "1"]), direct);
+                    }
                     if gdi || backend == Backend::GdiCpu {
-                        let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
                         assert!(args.contains(&"gdigrab"));
                         assert!(args.windows(2).any(|p| p == ["-show_region", "0"]));
                         assert!(args.windows(2).any(|p| p == ["-offset_x", "-1920"]));
