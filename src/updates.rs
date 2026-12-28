@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const REPO: &str = include_str!("../release-repo.txt");
+const REPO: &str = include_str!("../distribution/release-repo.txt");
 const ASSET: &str = "xivReplay-Setup.exe";
 const LIMIT: u64 = 256 * 1024 * 1024;
 const INTERVAL: Duration = Duration::from_secs(6 * 3600);

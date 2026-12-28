@@ -2,9 +2,9 @@
 
 Записывай отдельное окно или монитор и сохраняй последние минуты игры. Для Windows 10 и 11 x64.
 
-**[Скачать установщик xivReplay для Windows](https://github.com/uraniloks/xivReplay/releases/latest/download/xivReplay-Setup.exe)** · [Все версии](https://github.com/uraniloks/xivReplay/releases)
+**[Скачать установщик xivReplay для Windows](https://github.com/uraniloks/xivReplay/releases/latest/download/xivReplay-Setup.exe)** · [Что нового](https://github.com/uraniloks/xivReplay/releases/latest) · [Все версии](https://github.com/uraniloks/xivReplay/releases)
 
-[Код на Rust](src) · [Сборка](#сборка-из-исходников) · [Руководство](distribution/README.md) · [Что нового в 0.10.4](distribution/v0.10.4.md)
+[Руководство](distribution/README.md) · [Исходники на Rust](src) · [Сборка](#сборка-из-исходников) · [Лицензия MIT](LICENSE.txt)
 
 ## Первый запуск
 
@@ -39,7 +39,7 @@
 
 ## Сборка из исходников
 
-Код приложения xivReplay открыт под [лицензией MIT](LICENSE). Для сборки 0.10.4 используй тег `v0.10.4` или [скачай исходники версии 0.10.4](https://github.com/uraniloks/xivReplay/archive/refs/tags/v0.10.4.zip). Лицензия дополнительного модуля FFmpeg указана в [инструкции по сборке](tools/amd/README.md).
+Ветка [main](https://github.com/uraniloks/xivReplay/tree/main) содержит последние изменения. Версия приложения указана в [Cargo.toml](Cargo.toml). Чтобы собрать конкретный выпуск, выбери соответствующий тег или скачай **Source code (zip)** на странице [нужного релиза](https://github.com/uraniloks/xivReplay/releases).
 
 Для Windows x64 подойдёт Rust stable. Сборка проверена с Rust 1.100.0 для `x86_64-pc-windows-gnu` и MinGW-w64 из w64devkit. Добавь каталог с `gcc.exe` и `windres.exe` в PATH. Для MSVC нужны Visual Studio Build Tools с поддержкой C++ и Windows SDK.
 
@@ -67,14 +67,14 @@ Get-FileHash .\tools\ffmpeg.exe, .\tools\ffprobe.exe
 ## Как помочь проекту
 
 - За захват и буфер отвечают [engine.rs](src/engine.rs) и [capture_backend.rs](src/capture_backend.rs), за звук — [audio.rs](src/audio.rs) и [app_audio.rs](src/app_audio.rs). Интерфейс начинается в [ui.rs](src/ui.rs).
-- Cargo подключает [изменённую библиотеку eframe](vendor/eframe/REPLAY-LITE-PATCH.md) из этого репозитория. Канал обновлений задаёт `release-repo.txt`. Сборка из форка по умолчанию проверяет релизы основного проекта.
-- Перед pull request запусти `cargo fmt --check`, `cargo clippy --locked --release --all-targets -- -D warnings` и обычные тесты. Часть дополнительных проверок захватывает реальный экран и звук. Выбирай их по отдельности, сверяясь с [описанием проверок](VALIDATION.md).
+- Cargo подключает [изменённую библиотеку eframe](vendor/eframe/REPLAY-LITE-PATCH.md) из этого репозитория. Канал обновлений задаёт [distribution/release-repo.txt](distribution/release-repo.txt). Сборка из форка по умолчанию проверяет релизы основного проекта.
+- Перед pull request запусти `cargo fmt --check`, `cargo clippy --locked --release --all-targets -- -D warnings` и обычные тесты. Часть дополнительных проверок захватывает реальный экран и звук. Выбирай их по отдельности, сверяясь с [описанием проверок](distribution/VALIDATION.md).
 - В [сообщении об ошибке](https://github.com/uraniloks/xivReplay/issues) укажи версию программы, Windows, видеокарту, режим захвата и шаги для повторения. Перед отправкой убери из логов личные пути и названия окон.
 
 ## О дистрибутиве
 
 Здесь публикуются готовые сборки. Видео и звук обрабатываются на компьютере. Для проверки обновлений приложение обращается к GitHub. Клипы и логи автоматически не отправляются.
 
-В комплект входят FFmpeg и FFprobe из [сборки Gyan](https://www.gyan.dev/ffmpeg/builds/) под GPLv3. [Исходный код FFmpeg для этой сборки](https://github.com/FFmpeg/FFmpeg/commit/74e4393595). Сведения о компонентах и лицензии включены в установщик.
+В комплект входят FFmpeg и FFprobe из [сборки Gyan](https://www.gyan.dev/ffmpeg/builds/) под GPLv3. [Исходный код FFmpeg для этой сборки](https://github.com/FFmpeg/FFmpeg/commit/74e4393595). [Лицензии зависимостей](vendor/THIRD-PARTY-LICENSES.txt) и сведения о компонентах включены в установщик.
 
 Для ускорения захвата монитора на AMD можно собрать [отдельный модуль FFmpeg с фильтром xiv_nv12](tools/amd/README.md) под LGPL-2.1-or-later. Собери его до запуска `build.ps1`. Скрипт упаковки добавит модуль, уведомления о лицензиях и архив исходников в установщик и ZIP. Без этого модуля приложение использует обычный FFmpeg.

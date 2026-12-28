@@ -327,7 +327,7 @@ fn dashboard_layout_smoke() {
             label: "DISPLAY2".into(),
         },
     ];
-    let icon = image::load_from_memory(include_bytes!("../assets/xivReplay.png"))
+    let icon = image::load_from_memory(include_bytes!("../distribution/assets/xivReplay.png"))
         .unwrap()
         .into_rgba8();
     let mut app = App {

@@ -8,4 +8,4 @@
 *.ico binary
 *.png binary
 vendor/** linguist-vendored
-THIRD-PARTY-LICENSES.txt linguist-generated
+vendor/THIRD-PARTY-LICENSES.txt linguist-generated

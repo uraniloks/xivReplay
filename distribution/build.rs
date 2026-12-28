@@ -1,8 +1,8 @@
 use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
-    println!("cargo:rerun-if-changed=assets/xivReplay.ico");
-    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=distribution/assets/xivReplay.ico");
+    println!("cargo:rerun-if-changed=distribution/build.rs");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -27,7 +27,7 @@ fn main() {
         env!("CARGO_PKG_VERSION_PATCH")
     );
     let resources = format!(
-        r#"1 ICON "assets/xivReplay.ico"
+        r#"1 ICON "distribution/assets/xivReplay.ico"
 1 VERSIONINFO
 FILEVERSION {numeric}
 PRODUCTVERSION {numeric}

@@ -81,8 +81,10 @@ fn main() -> eframe::Result<()> {
             .with_visible(!startup::background())
             .with_active(!startup::background())
             .with_icon(
-                eframe::icon_data::from_png_bytes(include_bytes!("../assets/xivReplay.png"))
-                    .expect("embedded xivReplay icon"),
+                eframe::icon_data::from_png_bytes(include_bytes!(
+                    "../distribution/assets/xivReplay.png"
+                ))
+                .expect("embedded xivReplay icon"),
             )
             .with_inner_size(if compact_preview {
                 [375.0, 680.0]

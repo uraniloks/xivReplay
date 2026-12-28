@@ -2,6 +2,7 @@
 name = "xivreplay"
 version = "0.10.4"
 edition = "2021"
+build = "distribution/build.rs"
 license = "MIT"
 
 [dependencies]

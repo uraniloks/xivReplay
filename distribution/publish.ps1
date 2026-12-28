@@ -1,11 +1,11 @@
 # Publish only the already-built installer, never the source tree or user data.
 param([switch]$Publish)
 $ErrorActionPreference = 'Stop'
-Push-Location $PSScriptRoot
+Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
     $cli = (Get-Command gh.exe -ErrorAction SilentlyContinue).Source
     if (-not $cli) { $cli = (Resolve-Path '..\.tools\xiv-gh\bin\gh.exe').Path }
-    $repo = (Get-Content -Raw 'release-repo.txt').Trim()
+    $repo = (Get-Content -Raw 'distribution/release-repo.txt').Trim()
     if ($repo -ne 'uraniloks/xivReplay') { throw 'Unexpected release target' }
     $version = ((Get-Content -Raw Cargo.toml) -split 'version = "')[1].Split('"')[0]
     if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a stable version' }

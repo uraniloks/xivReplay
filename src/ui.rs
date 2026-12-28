@@ -137,7 +137,7 @@ impl App {
                 }
             }
         }
-        let icon = image::load_from_memory(include_bytes!("../assets/xivReplay.png"))
+        let icon = image::load_from_memory(include_bytes!("../distribution/assets/xivReplay.png"))
             .expect("embedded xivReplay logo")
             .into_rgba8();
         let logo = cc.egui_ctx.load_texture(

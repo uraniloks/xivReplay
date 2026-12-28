@@ -605,7 +605,7 @@ unsafe fn tray_icon(instance: HINSTANCE) -> HICON {
     // Builds without a resource compiler still include the window artwork.
     #[repr(align(4))]
     struct AlignedPng<const N: usize>([u8; N]);
-    let png = AlignedPng(*include_bytes!("../assets/xivReplay.png"));
+    let png = AlignedPng(*include_bytes!("../distribution/assets/xivReplay.png"));
     CreateIconFromResourceEx(
         png.0.as_ptr(),
         png.0.len() as u32,

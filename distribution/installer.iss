@@ -5,7 +5,7 @@
 #define Product "xivReplay"
 #define Package "xivReplay"
 #endif
-#define Payload "dist\" + Package
+#define Payload "..\dist\" + Package
 #define Version GetStringFileInfo(Payload + "\xivReplay.exe", "FileVersion")
 
 [Setup]
@@ -21,7 +21,7 @@ VersionInfoVersion={#Version}
 VersionInfoProductName={#Product}
 VersionInfoDescription={#Product} Setup
 AppPublisher={#Product}
-OutputDir=dist
+OutputDir=..\dist
 OutputBaseFilename={#Package}-Setup
 SetupIconFile=assets\xivReplay.ico
 UninstallDisplayIcon={app}\xivReplay.exe

@@ -46,16 +46,16 @@ try {
     } elseif (Test-Path -LiteralPath "$destination\tools\$($workerFiles[0])") {
         throw "Stale AMD worker in $destination. Use a clean package directory."
     }
-    Copy-Item -LiteralPath 'distribution\README.md','VALIDATION.md','LICENSE' -Destination $destination
+    Copy-Item -LiteralPath 'distribution\README.md','distribution\VALIDATION.md','vendor\THIRD-PARTY-LICENSES.txt' -Destination $destination
+    Copy-Item -LiteralPath 'LICENSE.txt' -Destination "$destination\LICENSE"
     Copy-Item -LiteralPath 'vendor\eframe\REPLAY-LITE-PATCH.md' -Destination "$destination\RUNTIME-PATCH.txt"
-    if (Test-Path -LiteralPath 'THIRD-PARTY-LICENSES.txt') { Copy-Item -LiteralPath 'THIRD-PARTY-LICENSES.txt' -Destination $destination }
     Get-ChildItem -LiteralPath $destination -Recurse -File | Where-Object Name -ne 'SHA256SUMS.txt' | Get-FileHash -Algorithm SHA256 | ForEach-Object {
         '{0}  {1}' -f $_.Hash, $_.Path.Substring($destination.Length+1)
     } | Set-Content -LiteralPath "$destination\SHA256SUMS.txt" -Encoding utf8
     Compress-Archive -LiteralPath $destination -DestinationPath (Join-Path $PSScriptRoot "dist\$package.zip") -Force
     Write-Output $destination
     if ($Installer) {
-        & $IsccPath /Q @defines 'installer.iss'
+        & $IsccPath /Q @defines 'distribution\installer.iss'
         if ($LASTEXITCODE -ne 0) { throw 'Installer build failed' }
         Write-Output (Get-Item -LiteralPath "dist\$package-Setup.exe").FullName
     }
