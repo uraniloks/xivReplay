@@ -683,6 +683,7 @@ struct Editor {
     single: bool,
     drag: Option<Drag>,
     seek: Option<(Instant, f64)>,
+    resume_at: Option<Instant>,
     preview: Option<Reply<(f64, ColorImage)>>,
     snap: Option<Reply<f64>>,
     confirm_delete: Option<bool>,
@@ -722,6 +723,7 @@ impl Editor {
             single: false,
             drag: None,
             seek: Some((Instant::now(), 0.)),
+            resume_at: None,
             preview: None,
             snap: None,
             confirm_delete: None,
@@ -730,7 +732,12 @@ impl Editor {
         }
     }
 
+    fn playing(&self) -> bool {
+        self.player.is_some() || self.resume_at.is_some()
+    }
+
     fn stop(&mut self) {
+        self.resume_at = None;
         if self.player.take().is_some()
             && self
                 .image
@@ -742,7 +749,7 @@ impl Editor {
     }
 
     fn play(&mut self, whole: bool) {
-        if self.player.is_some() && !whole {
+        if self.playing() && !whole {
             self.stop();
             return;
         }
@@ -766,6 +773,17 @@ impl Editor {
         self.stop();
         self.cursor = t.clamp(0., self.meta.duration);
         self.seek = Some((Instant::now() + Duration::from_millis(70), self.cursor));
+    }
+
+    // Drop the old audio/video immediately. Keep the play intent across repeated
+    // keys and drag events without launching a decoder for every mouse movement.
+    fn move_cursor(&mut self, ctx: &egui::Context, t: f64) {
+        let resume = self.playing();
+        self.seek_to(t);
+        if resume {
+            self.resume_at = Some(Instant::now() + Duration::from_millis(50));
+        }
+        ctx.request_repaint();
     }
     fn set_start(&mut self, ctx: &egui::Context, at: f64) {
         let t = at.clamp(0., (self.end - 0.1).max(0.));
@@ -795,6 +813,19 @@ impl Editor {
                     self.warning =
                         Some("Не удалось выбрать начало. Сдвинь границу чуть левее.".into())
                 }
+            }
+        }
+        if let Some(deadline) = self.resume_at.filter(|_| self.drag.is_none()) {
+            if self.cursor >= self.end - 0.045 {
+                // Seeking to the end should show the last still, not loop.
+                self.resume_at = None;
+            } else if deadline > Instant::now() {
+                ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
+                return;
+            } else {
+                self.resume_at = None;
+                self.play(false);
+                ctx.request_repaint();
             }
         }
         if let Some(p) = &mut self.player {
@@ -910,10 +941,10 @@ impl Editor {
             self.play(false);
         }
         if key(egui::Key::ArrowLeft) {
-            self.seek_to(self.cursor - 0.1);
+            self.move_cursor(ui.ctx(), self.cursor - 0.1);
         }
         if key(egui::Key::ArrowRight) {
-            self.seek_to(self.cursor + 0.1);
+            self.move_cursor(ui.ctx(), self.cursor + 0.1);
         }
         if key(egui::Key::I) {
             self.set_start(ui.ctx(), self.cursor);
@@ -932,7 +963,7 @@ impl Editor {
                 6,
             );
         }
-        let playing = self.player.is_some();
+        let playing = self.playing();
         if !playing && (click.hovered() || self.cursor == 0.) {
             let p = ui.painter();
             p.circle_filled(area.center(), 25., Color32::from_black_alpha(180));
@@ -1176,13 +1207,16 @@ impl Editor {
         if let Some(pos) = response.interact_pointer_pos() {
             let time = point(pos.x);
             if response.clicked() {
-                self.seek_to(time);
+                self.move_cursor(ui.ctx(), time);
             }
-            if response.dragged() || response.drag_stopped() {
+            if response.drag_started()
+                || response.drag_stopped()
+                || (response.dragged() && response.drag_delta() != egui::Vec2::ZERO)
+            {
                 match self.drag {
                     Some(Drag::Start) => self.seek_to(time.min((self.end - 0.1).max(0.))),
                     Some(Drag::End) => self.set_end(time),
-                    _ => self.seek_to(time),
+                    _ => self.move_cursor(ui.ctx(), time),
                 }
             }
         }

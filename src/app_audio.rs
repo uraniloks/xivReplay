@@ -581,6 +581,14 @@ impl SplitCapture {
         if !had_music && !had_other {
             return None;
         }
+        // A live player (including its silent WASAPI packets) cannot stand in
+        // for the game and chat if the exclusion stream missed a block.
+        // The chat sidechain is only a signal, never an extra audio source.
+        let audible = |block: &Stereo| block.iter().any(|[l, r]| l.abs().max(r.abs()) > 0.0001);
+        if (!had_other && (audible(&voice) || !audible(&music))) || (!had_music && !audible(&other))
+        {
+            return None;
+        }
         // The sidechain never goes to the output. Avoid cancelling opposed
         // stereo channels when the client uses spatial voice processing.
         let discord = voice.map(|[left, right]| {
@@ -650,6 +658,40 @@ mod tests {
         assert!(block.discord_connected && block.discord.iter().all(|s| s.abs() == 0.08));
         assert_eq!(block.music[0], [0.33; 2]);
         assert_eq!(block.other[0], [0.11; 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_game_packets_fall_back_instead_of_losing_chat() -> Result<()> {
+        let now = Instant::now();
+        let mut buf = SplitBuffers {
+            music_pid: Some(1),
+            discord_pid: Some(2),
+            ..Default::default()
+        };
+        buf.music.push(&[[0.33; 2]; BLOCK * 4], now);
+        buf.discord.push(&[[0.08, -0.08]; BLOCK * 2], now);
+        let mut split = SplitCapture {
+            stop: Arc::new(StopEvent::new()?),
+            buffer: Arc::new(Mutex::new(buf)),
+        };
+        assert!(split.block(now).is_none());
+        split
+            .buffer
+            .lock()
+            .unwrap()
+            .other
+            .push(&[[0.11; 2]; BLOCK * 2], now);
+        let recovered = split.block(now).unwrap();
+        assert_eq!(recovered.other[0], [0.11; 2]);
+        assert_eq!(recovered.music[0], [0.33; 2]);
+        // Music by itself remains eligible for ducking on microphone speech.
+        assert!(split.block(now).is_some());
+        assert!(split.block(now).is_some());
+        let mut b = split.buffer.lock().unwrap();
+        b.music.push(&[[0.; 2]; BLOCK * 2], now);
+        drop(b);
+        assert!(split.block(now).is_none());
         Ok(())
     }
 

@@ -34,17 +34,18 @@ try {
     New-Item -ItemType Directory -Force "$destination\tools" | Out-Null
     Copy-Item -LiteralPath 'target\release\xivreplay.exe' -Destination "$destination\xivReplay.exe"
     Copy-Item -LiteralPath 'tools\ffmpeg.exe','tools\ffprobe.exe','tools\FFMPEG-README.txt','tools\FFMPEG-LICENSE.txt' -Destination "$destination\tools"
-    $workerFiles = @('xiv-amd-v1.exe', 'xiv-amd-v1-source.tar.xz', 'xiv-amd-v1-notice.txt')
+    $workerFiles = @('xiv-gpu-v2.exe', 'xiv-gpu-v2-source.tar.xz', 'xiv-gpu-v2-notice.txt')
     if (Test-Path -LiteralPath "tools\$($workerFiles[0])" -PathType Leaf) {
         foreach ($file in $workerFiles) {
             if (-not (Test-Path -LiteralPath "tools\$file" -PathType Leaf)) {
-                throw "Missing tools\$file. Rebuild the AMD worker using tools\amd\README.md."
+                throw "Missing tools\$file. Rebuild the GPU worker using tools\gpu\README.md."
             }
             Copy-Item -LiteralPath "tools\$file" -Destination "$destination\tools"
         }
-        $defines += '/DAmdWorker'
+        Copy-Item -LiteralPath 'tools\Test-NVENC.cmd' -Destination "$destination\tools"
+        $defines += '/DGpuWorker'
     } elseif (Test-Path -LiteralPath "$destination\tools\$($workerFiles[0])") {
-        throw "Stale AMD worker in $destination. Use a clean package directory."
+        throw "Stale GPU worker in $destination. Use a clean package directory."
     }
     Copy-Item -LiteralPath 'distribution\README.md','distribution\VALIDATION.md','vendor\THIRD-PARTY-LICENSES.txt' -Destination $destination
     Copy-Item -LiteralPath 'LICENSE.txt' -Destination "$destination\LICENSE"

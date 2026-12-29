@@ -60,6 +60,12 @@ fn main() -> eframe::Result<()> {
         }
         return Ok(());
     }
+    if std::env::args().any(|a| a == "--nvenc-test") {
+        if engine::nvenc_check::run().is_err() {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if std::env::args().any(|a| a == "--self-test") {
         if let Err(e) = engine::self_test() {
             let _ = std::fs::write(

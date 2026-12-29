@@ -5,6 +5,135 @@ use egui::epaint::{ImageData, Primitive};
 use std::collections::HashMap;
 
 #[test]
+#[ignore = "offscreen timeline, real decoder, generated video, no audio output"]
+fn seek_follows_playback_state() -> anyhow::Result<()> {
+    let dir = config::data_dir().join("test").join(config::unique());
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("Replay-seek.mp4");
+    let status = config::command("ffmpeg.exe")
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=320x180:r=30:d=6",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "2",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "30",
+        ])
+        .arg(&path)
+        .status()?;
+    anyhow::ensure!(status.success());
+    let clip = Clip {
+        size: path.metadata()?.len(),
+        changed: path.metadata()?.modified()?,
+        path: path.clone(),
+    };
+    let ctx = egui::Context::default();
+    let mut ed = Editor::new(clip, clips::probe(&path)?, None, &ctx);
+    ed.tiles = None;
+    ed.muted = true;
+    let frame = |ed: &mut Editor, x: f32, pressed: Option<bool>| {
+        let pos = pos2(x, 35.);
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(630., 160.))),
+            events: vec![egui::Event::PointerMoved(pos)],
+            ..Default::default()
+        };
+        if let Some(pressed) = pressed {
+            input.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            });
+        }
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| ed.timeline(ui));
+        });
+    };
+    let wait = |ed: &mut Editor, from: f64| -> anyhow::Result<()> {
+        let until = Instant::now() + Duration::from_secs(5);
+        while ed.cursor < from + 0.06 {
+            ed.update(&ctx);
+            anyhow::ensure!(
+                ed.playing() && ed.warning.is_none() && Instant::now() < until,
+                "did not resume at {from}, cursor={}, warning={:?}",
+                ed.cursor,
+                ed.warning
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    };
+    frame(&mut ed, 215., None);
+    frame(&mut ed, 215., Some(true));
+    frame(&mut ed, 215., Some(false));
+    assert!(!ed.playing() && (ed.cursor - 2.).abs() < 0.05);
+    ed.play(false);
+    wait(&mut ed, 2.)?;
+    frame(&mut ed, 315., Some(true));
+    frame(&mut ed, 315., Some(false));
+    assert!(ed.playing() && (ed.cursor - 3.).abs() < 0.05);
+    wait(&mut ed, 3.)?;
+    frame(&mut ed, 330., Some(true));
+    frame(&mut ed, 370., None);
+    frame(&mut ed, 410., None);
+    assert_eq!(ed.drag, Some(Drag::Cursor));
+    thread::sleep(Duration::from_millis(90));
+    ed.update(&ctx);
+    assert!(
+        ed.playing() && ed.player.is_none(),
+        "must not restart during drag"
+    );
+    frame(&mut ed, 415., Some(false));
+    assert!(ed.drag.is_none() && (ed.cursor - 4.).abs() < 0.05);
+    wait(&mut ed, 4.)?;
+    let arrow = |ed: &mut Editor, key| {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(870., 700.))),
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ed.show(ui, false, &mut true);
+            });
+        });
+    };
+    arrow(&mut ed, egui::Key::ArrowLeft);
+    assert!(ed.playing() && ed.resume_at.is_some());
+    let at = ed.cursor;
+    arrow(&mut ed, egui::Key::ArrowRight);
+    assert!((ed.cursor - at - 0.1).abs() < 0.001);
+    let target = ed.cursor;
+    wait(&mut ed, target)?;
+    ed.move_cursor(&ctx, 1.);
+    ed.play(false); // Space during the debounce cancels auto-resume.
+    thread::sleep(Duration::from_millis(100));
+    ed.update(&ctx);
+    assert!(!ed.playing() && ed.cursor == 1.);
+    ed.play(false);
+    ed.move_cursor(&ctx, ed.end);
+    ed.update(&ctx);
+    assert!(!ed.playing() && ed.cursor == ed.end);
+    Ok(())
+}
+
+#[test]
 fn preview_reuses_texture_without_overwriting_gallery_cover() {
     let ctx = egui::Context::default();
     let image = |size| ColorImage::filled(size, Color32::BLUE);

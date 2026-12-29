@@ -15,7 +15,7 @@ pub(super) enum Backend {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum AmdConversion {
+pub(super) enum Conversion {
     #[default]
     Auto,
     Shader,
@@ -28,7 +28,7 @@ pub(super) enum AmdConversion {
 pub(super) struct Source {
     pub size: (i32, i32),
     pub gdi: bool,
-    pub amd: AmdConversion,
+    pub conversion: Conversion,
 }
 impl Source {
     pub fn new(m: &Monitor, cfg: &Config) -> Self {
@@ -41,27 +41,34 @@ impl Source {
         Self {
             size: (w.max(2) & !1, h.max(2) & !1),
             gdi: false,
-            amd: AmdConversion::Auto,
+            conversion: Conversion::Auto,
         }
     }
 
     pub fn select_conversion(&mut self, backend: Backend, m: &Monitor, cfg: &Config) {
-        if self.amd == AmdConversion::Stock {
+        if self.conversion == Conversion::Stock {
             return;
         }
         let [l, t, r, b] = m.rect;
         // Re-evaluate the size on every reconnect. If a game switches display
         // modes, use the regular scaling graph until the original size returns.
-        self.amd = if backend == Backend::Amd
-            && m.vendor_id == 0x1002
+        let supported = matches!(
+            (backend, m.vendor_id),
+            (Backend::Amd, 0x1002)
+                | (Backend::Nvidia, 0x10de)
+                // Never retry the shader when the direct NVIDIA path failed
+                // and we are trying a compatibility upload on that same GPU.
+                | (Backend::NvidiaNv12, 0x8086 | 0x1002)
+        );
+        self.conversion = if supported
             && !cfg.window_mode
             && !self.gdi
             && self.size == (r - l, b - t)
             && (self.size.0 | self.size.1) & 1 == 0
         {
-            AmdConversion::Shader
+            Conversion::Shader
         } else {
-            AmdConversion::Auto
+            Conversion::Auto
         };
     }
 }
@@ -69,8 +76,8 @@ impl Backend {
     // The direct GPU paths have no CPU video scaling. A pool per filter
     // graph (one worker per logical core) is wasted on routing audio and
     // GPU surfaces. Leave the encoder and any CPU conversion paths alone.
-    pub(super) fn direct_filter_threads(self, cmd: &mut Command) {
-        if matches!(self, Self::Amd | Self::Nvidia) {
+    pub(super) fn direct_filter_threads(self, cmd: &mut Command, shader: bool) {
+        if shader || matches!(self, Self::Amd | Self::Nvidia) {
             cmd.args(["-filter_complex_threads", "1", "-filter_threads", "1"]);
         }
     }
@@ -142,11 +149,8 @@ impl Backend {
         } else {
             !cfg.window_mode && (width, height) != (w, h)
         };
-        let scale = "scale=w='min(iw,1920)':h='min(ih,1080)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear,format=yuv420p";
-        if self == Self::NvidiaNv12 {
-            cmd.args(["-init_hw_device", "cuda=enc:0"]);
-        }
-        let shader = source.amd == AmdConversion::Shader;
+        let shader = source.conversion == Conversion::Shader;
+        self.init_devices(cmd, monitor, shader, gdi);
         let source = if gdi {
             cmd.args([
                 "-f",
@@ -175,10 +179,6 @@ impl Backend {
             }
             "[1:v]".to_owned()
         } else {
-            let flags = if shader { ",SHADER=1" } else { "" };
-            cmd.arg("-init_hw_device")
-                .arg(format!("d3d11va=cap:{}{flags}", monitor.adapter))
-                .args(["-filter_hw_device", "cap"]);
             if cfg.window_mode {
                 let hwnd = cfg.window.as_ref().expect("checked window").hwnd;
                 format!("gfxcapture=hwnd={hwnd}:max_framerate={fps}:width={w}:height={h}:resize_mode=scale_aspect:capture_cursor=1:display_border=0:output_fmt=bgra")
@@ -203,28 +203,61 @@ impl Backend {
                 String::new()
             };
             let output = if self.software() {
-                scale
+                Self::CPU_SCALE
             } else {
                 "format=nv12"
             };
             return format!("{input}{fit}{output}[v]");
         }
-        self.direct_filter_threads(cmd);
+        self.native_graph(cmd, &source, shader)
+    }
+
+    const CPU_SCALE: &str = "scale=w='min(iw,1920)':h='min(ih,1080)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear,format=yuv420p";
+
+    pub(super) fn init_devices(
+        self,
+        cmd: &mut Command,
+        monitor: &Monitor,
+        shader: bool,
+        gdi: bool,
+    ) {
+        if self == Self::NvidiaNv12 {
+            cmd.args(["-init_hw_device", "cuda=enc:0"]);
+        }
+        if !gdi {
+            let flags = if shader { ",SHADER=1" } else { "" };
+            cmd.arg("-init_hw_device")
+                .arg(format!("d3d11va=cap:{}{flags}", monitor.adapter))
+                .args(["-filter_hw_device", "cap"]);
+        }
+    }
+
+    // Shared with the synthetic video tests. The native NVIDIA graph passes
+    // D3D11 textures to NVENC. Only the cross-adapter graph downloads NV12.
+    pub(super) fn native_graph(self, cmd: &mut Command, source: &str, shader: bool) -> String {
+        self.direct_filter_threads(cmd, shader);
         let filter = match self {
             Self::Amd if shader => "xiv_nv12",
+            Self::Nvidia if shader => "xiv_nv12=mode=nvenc",
+            Self::NvidiaNv12 if shader => "xiv_nv12=mode=hybrid",
             Self::Amd => "vpp_amf=format=nv12",
             Self::Nvidia => return format!("{source}[v]"),
             Self::Intel | Self::NvidiaNv12 => {
                 "hwdownload,format=bgra,pad=ceil(iw/2)*2:ceil(ih/2)*2,format=nv12"
             }
             Self::DesktopCpu | Self::GdiCpu => {
-                return format!("{source},hwdownload,format=bgra,{scale}[v]")
+                return format!("{source},hwdownload,format=bgra,{}[v]", Self::CPU_SCALE)
             }
         };
         format!("{source},{filter}[v]")
     }
 
     pub(super) fn encoder(self, cmd: &mut Command, cfg: &Config) {
+        self.video_encoder(cmd, cfg, true);
+        cmd.args(["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]);
+    }
+
+    pub(super) fn video_encoder(self, cmd: &mut Command, cfg: &Config, short_queue: bool) {
         let fps = self.fps(cfg.fps);
         cmd.arg("-r")
             .arg(fps.to_string())
@@ -278,6 +311,10 @@ impl Backend {
                 "yuv420p",
             ]),
         };
+        // The benchmark also exercises the original default queue.
+        if short_queue && matches!(self, Self::Nvidia | Self::NvidiaNv12) {
+            cmd.args(["-delay:v", "2"]);
+        }
         cmd.arg("-b:v")
             .arg(format!("{}M", cfg.mbps))
             .arg("-maxrate")
@@ -285,21 +322,13 @@ impl Backend {
             .arg("-bufsize")
             .arg(format!("{}M", cfg.mbps * 2))
             .arg("-g")
-            .arg((fps * 2).to_string())
+            .arg(fps.to_string())
             .args([
                 "-bf",
                 "0",
                 "-force_key_frames",
-                // First playable chunk at 0.5s, then a normal two-second GOP.
-                "expr:gte(t,n_forced*2-1.5)",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-ar",
-                "48000",
-                "-ac",
-                "2",
+                // Match segment_args: a short first chunk, then one IDR per second.
+                "expr:gte(t,n_forced-0.75)",
             ]);
     }
 }
@@ -345,16 +374,15 @@ mod tests {
         for backend in [
             Backend::Intel,
             Backend::Nvidia,
-            Backend::NvidiaNv12,
             Backend::DesktopCpu,
             Backend::GdiCpu,
         ] {
             src.select_conversion(backend, &m, &cfg);
-            assert_eq!(src.amd, AmdConversion::Auto);
+            assert_eq!(src.conversion, Conversion::Auto);
         }
         src.select_conversion(Backend::Amd, &m, &cfg);
-        assert_eq!(src.amd, AmdConversion::Shader);
-        let mut cmd = Command::new("xiv-amd-v1");
+        assert_eq!(src.conversion, Conversion::Shader);
+        let mut cmd = Command::new("xiv-gpu-v2");
         let graph = Backend::Amd.video(&mut cmd, &m, &cfg, src);
         assert!(graph.starts_with("ddagrab=output_idx=1:"));
         assert!(graph.contains("draw_mouse=1"));
@@ -364,25 +392,25 @@ mod tests {
 
         cfg.window_mode = true;
         src.select_conversion(Backend::Amd, &m, &cfg);
-        assert_eq!(src.amd, AmdConversion::Auto);
+        assert_eq!(src.conversion, Conversion::Auto);
         cfg.window_mode = false;
         src.gdi = true;
         src.select_conversion(Backend::Amd, &m, &cfg);
-        assert_eq!(src.amd, AmdConversion::Auto);
+        assert_eq!(src.conversion, Conversion::Auto);
         src.gdi = false;
         m.rect[0] = -1280;
         src.select_conversion(Backend::Amd, &m, &cfg);
-        assert_eq!(src.amd, AmdConversion::Auto);
+        assert_eq!(src.conversion, Conversion::Auto);
         m.rect[0] = -1366;
         src.select_conversion(Backend::Amd, &m, &cfg);
-        assert_eq!(src.amd, AmdConversion::Shader);
+        assert_eq!(src.conversion, Conversion::Shader);
         m.vendor_id = 0x10de;
         src.select_conversion(Backend::Amd, &m, &cfg);
-        assert_eq!(src.amd, AmdConversion::Auto);
+        assert_eq!(src.conversion, Conversion::Auto);
         m.vendor_id = 0x1002;
-        src.amd = AmdConversion::Stock;
+        src.conversion = Conversion::Stock;
         src.select_conversion(Backend::Amd, &m, &cfg);
-        assert_eq!(src.amd, AmdConversion::Stock);
+        assert_eq!(src.conversion, Conversion::Stock);
         let mut cmd = Command::new("ffmpeg");
         let legacy = Backend::Amd.video(&mut cmd, &m, &cfg, src);
         assert!(legacy.ends_with(",vpp_amf=format=nv12[v]"));
@@ -419,7 +447,7 @@ mod tests {
                         Source {
                             size,
                             gdi,
-                            amd: AmdConversion::Auto,
+                            conversion: Conversion::Auto,
                         },
                     );
                     assert!(!graph.contains("gfxcapture"));
@@ -442,6 +470,105 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn nvenc_native_and_hybrid_use_correct_adapter_and_keep_idr_settings() {
+        for (vendor, mode) in [(0x10de, "nvenc"), (0x8086, "hybrid"), (0x1002, "hybrid")] {
+            let mut monitor = Monitor {
+                adapter: 2,
+                output: 1,
+                rect: [-1366, 0, 0, 768],
+                vendor_id: vendor,
+                label: String::new(),
+            };
+            let mut cfg = Config {
+                encoder: Encoder::Nvidia,
+                fps: 60,
+                ..Default::default()
+            };
+            let backend = Backend::select(cfg.encoder, vendor);
+            let mut src = Source::new(&monitor, &cfg);
+            src.select_conversion(backend, &monitor, &cfg);
+            assert_eq!(src.conversion, Conversion::Shader);
+            let mut cmd = Command::new("xiv-gpu-v2");
+            let graph = backend.video(&mut cmd, &monitor, &cfg, src);
+            backend.encoder(&mut cmd, &cfg);
+            assert!(graph.starts_with("ddagrab=output_idx=1:"));
+            assert!(graph.ends_with(&format!(",xiv_nv12=mode={mode}[v]")));
+            assert!(!graph.contains("hwdownload") && !graph.contains("scale="));
+            let args: Vec<_> = cmd.get_args().map(|x| x.to_str().unwrap()).collect();
+            for pair in [
+                ["-init_hw_device", "d3d11va=cap:2,SHADER=1"],
+                ["-filter_hw_device", "cap"],
+                ["-filter_complex_threads", "1"],
+                ["-filter_threads", "1"],
+                ["-c:v", "h264_nvenc"],
+                ["-preset", "p2"],
+                ["-delay:v", "2"],
+                ["-rc-lookahead", "0"],
+                ["-forced-idr", "1"],
+                ["-g", "60"],
+                ["-bf", "0"],
+                ["-r", "60"],
+            ] {
+                assert!(args.windows(2).any(|p| p == pair), "{pair:?}");
+            }
+            assert_eq!(args.contains(&"cuda=enc:0"), mode == "hybrid");
+            cfg.window_mode = true;
+            src.select_conversion(backend, &monitor, &cfg);
+            assert_eq!(src.conversion, Conversion::Auto);
+            cfg.window_mode = false;
+            src.gdi = true;
+            src.select_conversion(backend, &monitor, &cfg);
+            assert_eq!(src.conversion, Conversion::Auto);
+            src.gdi = false;
+            monitor.rect[0] = -1280;
+            src.select_conversion(backend, &monitor, &cfg);
+            let resized = backend.video(&mut Command::new("ffmpeg"), &monitor, &cfg, src);
+            assert!(resized.contains("pad=1366:768") && !resized.contains("xiv_nv12"));
+            assert_eq!(src.conversion, Conversion::Auto);
+            monitor.rect[0] = -1366;
+            src.select_conversion(backend, &monitor, &cfg);
+            assert_eq!(src.conversion, Conversion::Shader);
+            src.conversion = Conversion::Stock;
+            src.select_conversion(backend, &monitor, &cfg);
+            assert_eq!(src.conversion, Conversion::Stock);
+            let mut stock = Command::new("ffmpeg");
+            let graph = backend.video(&mut stock, &monitor, &cfg, src);
+            assert!(!graph.contains("xiv_nv12"));
+            assert_eq!(graph.contains("hwdownload,format=bgra"), mode == "hybrid");
+            assert!(!stock
+                .get_args()
+                .any(|a| a.to_string_lossy().contains("SHADER=")));
+        }
+    }
+
+    #[test]
+    fn nvenc_compatibility_and_unknown_adapters_avoid_the_shader() {
+        for vendor in [0x10de, 0, 0x1414] {
+            let m = Monitor {
+                adapter: 0,
+                output: 0,
+                rect: [0, 0, 1920, 1080],
+                vendor_id: vendor,
+                label: String::new(),
+            };
+            let cfg = Config::default();
+            let mut src = Source::new(&m, &cfg);
+            src.select_conversion(Backend::NvidiaNv12, &m, &cfg);
+            assert_eq!(src.conversion, Conversion::Auto);
+        }
+        for backend in [
+            Backend::Intel,
+            Backend::Amd,
+            Backend::DesktopCpu,
+            Backend::GdiCpu,
+        ] {
+            let mut cmd = Command::new("ffmpeg");
+            backend.encoder(&mut cmd, &Config::default());
+            assert!(!cmd.get_args().any(|a| a == "-delay:v"));
         }
     }
 

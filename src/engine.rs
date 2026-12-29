@@ -5,7 +5,12 @@ use crate::{
 use anyhow::{Context, Result};
 #[path = "capture_backend.rs"]
 mod capture_backend;
-use capture_backend::{AmdConversion, Backend, Source};
+#[cfg(test)]
+#[path = "capture_qa.rs"]
+mod capture_qa;
+#[path = "nvenc_check.rs"]
+pub(crate) mod nvenc_check;
+use capture_backend::{Backend, Conversion, Source};
 use std::{
     collections::VecDeque,
     fs,
@@ -74,13 +79,20 @@ struct Segment {
     start: f64,
     end: f64,
     bytes: u64,
+    // The TS uses the previous file's clock. False after a restart or a gap.
+    continuous: bool,
 }
+fn part_name(name: &str) -> bool {
+    name.strip_prefix("part-")
+        .and_then(|n| n.strip_suffix(".ts"))
+        .is_some_and(|n| n.len() == 9 && n.bytes().all(|c| c.is_ascii_digit()))
+}
+
 fn parse_segment(root: &Path, line: &str) -> Option<Segment> {
     let (name, times) = line.split_once(',')?;
     let (start, end) = times.split_once(',')?;
     let name = name.trim_matches('"');
-    let number = name.strip_prefix("part-")?.strip_suffix(".ts")?;
-    if number.len() != 9 || !number.bytes().all(|c| c.is_ascii_digit()) {
+    if !part_name(name) {
         return None;
     }
     let start: f64 = start.parse().ok()?;
@@ -93,13 +105,23 @@ fn parse_segment(root: &Path, line: &str) -> Option<Segment> {
         start,
         end,
         bytes: 0,
+        continuous: false,
     })
 }
 fn read_segments(root: &Path) -> Vec<Segment> {
     let text = fs::read_to_string(root.join("segments.csv")).unwrap_or_default();
+    let mut previous_end = 0.;
     manifest_lines(&text)
         .filter_map(|line| parse_segment(root, line))
+        .map(|mut s| {
+            s.continuous = follows(previous_end, s.start);
+            previous_end = s.end;
+            s
+        })
         .collect()
+}
+fn follows(previous_end: f64, start: f64) -> bool {
+    previous_end > 0. && (previous_end - start).abs() < 0.00001
 }
 fn manifest_lines(text: &str) -> impl Iterator<Item = &str> {
     text.split_inclusive('\n')
@@ -139,6 +161,7 @@ fn pin(segments: &[Segment], dir: &Path) -> Result<Vec<Segment>> {
                 start: s.start,
                 end: s.end,
                 bytes: s.bytes,
+                continuous: s.continuous,
             })
         })
         .collect();
@@ -194,28 +217,95 @@ fn map_mixes(cmd: &mut std::process::Command, pairs: usize) {
     }
 }
 
-// The concat demuxer only accepts per-file options in unrestricted
-// mode. Keep the protocol local and generate every filename ourselves.
-fn concat_list(segments: &[Segment], fast: bool) -> Result<String> {
+// Own only files created by this mux attempt. This also covers a failed
+// launch, a retry with a different demuxer and an interrupted manifest write.
+#[derive(Default)]
+struct MuxScratch(Vec<PathBuf>);
+
+impl Drop for MuxScratch {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+impl MuxScratch {
+    fn create(&mut self, path: PathBuf) -> std::io::Result<fs::File> {
+        let file = fs::File::create_new(&path)?;
+        self.0.push(path);
+        Ok(file)
+    }
+
+    // Only the last TS before a capture restart can have an audio flush in
+    // the middle of the clip. A concat outpoint can also discard video packets
+    // interleaved after the extra AAC. Bound the audio input alone instead.
+    fn aligned_tail(&mut self, part: &Segment) -> Option<String> {
+        let name = format!("tail-{}.ts", config::unique());
+        let path = part.path.with_file_name(&name);
+        let file = self.create(path.clone()).ok()?;
+        let status = config::command("ffmpeg.exe")
+            .args(["-nostdin", "-v", "error", "-xerror", "-f", "mpegts", "-i"])
+            .arg(&part.path)
+            // This bitstream filter only drops whole late packets. With
+            // amount=0 it does not modify the bytes of any retained packet.
+            .args(["-map", "0", "-c", "copy", "-bsf:a"])
+            .arg(format!(
+                "noise=amount=0:drop='gte(pts*tb,{:.9})'",
+                part.end - part.start
+            ))
+            .args(["-f", "mpegts", "pipe:1"])
+            .stdout(file)
+            .stderr(Stdio::null())
+            .status()
+            .ok()?;
+        (status.success() && fs::metadata(path).is_ok_and(|m| m.len() > 0)).then_some(name)
+    }
+}
+
+// A single MPEG-TS demuxer reads a continuous run without probing every
+// file. After a capture restart use the timestamp-aware concat demuxer.
+fn concat_list(
+    segments: &[Segment],
+    continuous: bool,
+    mut align: impl FnMut(&Segment) -> Option<String>,
+) -> Result<String> {
     use std::fmt::Write as _;
     let mut lines = String::new();
     for (i, s) in segments.iter().enumerate() {
-        let name = format!("clip-{i:09}.ts");
+        let name = s
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
         anyhow::ensure!(
-            s.path.file_name() == Some(name.as_ref())
+            (part_name(name) || name == format!("clip-{i:09}.ts"))
                 && s.path.parent() == segments[0].path.parent(),
             "Некорректный фрагмент"
         );
-        writeln!(lines, "file '{name}'")?;
-        // Probe both ends normally: FFmpeg uses them to infer frame rate
-        // and the duration of the last packet. The encoder starts each TS
-        // with a keyframe and repeats the same stream descriptors.
-        if fast && i > 0 && i + 1 < segments.len() {
-            lines.push_str("option probesize 262144\noption analyzeduration 100000\noption skip_estimate_duration_from_pts 1\n");
+        if continuous {
+            writeln!(lines, "{name}")?;
+        } else {
+            let tail = segments
+                .get(i + 1)
+                .filter(|next| !next.continuous)
+                .and_then(|_| align(s));
+            let file = tail.as_deref().unwrap_or(name);
+            writeln!(lines, "file '{file}'")?;
+            writeln!(lines, "duration {:.9}", s.end - s.start)?;
         }
-        writeln!(lines, "duration {:.9}", s.end - s.start)?;
     }
     Ok(lines)
+}
+
+fn mux_duration_ok(stats: &[u8], expected: f64) -> bool {
+    let report = String::from_utf8_lossy(stats);
+    let elapsed = report
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("out_time_us="))
+        .and_then(|v| v.trim().parse::<i64>().ok());
+    elapsed.is_some_and(|us| us > 0 && (us as f64 / 1e6 - expected).abs() <= 0.20)
 }
 
 fn export(segments: &[Segment], folder: &Path, label: &str, audio_map: &[&str]) -> Result<PathBuf> {
@@ -225,32 +315,58 @@ fn export(segments: &[Segment], folder: &Path, label: &str, audio_map: &[&str]) 
     );
     fs::create_dir_all(folder).context("Не удалось создать папку клипов")?;
     let job = segments[0].path.parent().unwrap();
-    let fast = label == "Replay" && segments.len() > 2;
+    let continuous = segments.len() > 1 && segments[1..].iter().all(|s| s.continuous);
+    let duration = segments.iter().map(|s| s.end - s.start).sum::<f64>();
+    let small = segments.iter().map(|s| s.bytes).sum::<u64>() < 128 * 1024 * 1024;
     let mut output = folder.join(clip_name(label));
     if output.try_exists()? || output.with_extension("partial.mp4").try_exists()? {
         output = folder.join(format!("{label}-{}.mp4", config::unique()));
     }
     let partial = folder.join(format!("{label}-{}.partial.mp4", config::unique()));
     let mux_clip = |quick: bool, path: &Path| -> Result<std::process::Output> {
-        let manifest = job.join("concat.txt");
-        fs::write(&manifest, concat_list(segments, quick)?)?;
+        let mut scratch = MuxScratch::default();
+        let list = concat_list(segments, quick, |part| scratch.aligned_tail(part))?;
+        let name = format!("concat-{}.txt", config::unique());
+        let mut file = scratch.create(job.join(&name))?;
+        file.write_all(list.as_bytes())?;
+        drop(file);
         let mut mux = config::command("ffmpeg.exe");
-        mux.args([
+        mux.current_dir(job).args([
             "-hide_banner",
             "-loglevel",
             "error",
             "-nostdin",
             "-n",
-            "-f",
-            "concat",
-            "-protocol_whitelist",
-            "file",
-            "-safe",
-            if quick { "0" } else { "1" },
-            "-i",
-        ])
-        .arg(&manifest)
-        .args(["-map", "0:v:0"]);
+            "-nostats",
+            "-stats_period",
+            "3600",
+            "-progress",
+            "pipe:1",
+        ]);
+        if quick {
+            // Fixed, generated names only. No network protocols or arbitrary URLs.
+            mux.args([
+                "-xerror",
+                "-protocol_whitelist",
+                "file,concatf",
+                "-f",
+                "mpegts",
+                "-i",
+            ])
+            .arg(format!("concatf:{name}"));
+        } else {
+            mux.args([
+                "-protocol_whitelist",
+                "file",
+                "-f",
+                "concat",
+                "-safe",
+                "1",
+                "-i",
+            ])
+            .arg(&name);
+        }
+        mux.args(["-map", "0:v:0"]);
         for stream in audio_map {
             mux.args(["-map", stream]);
         }
@@ -271,21 +387,25 @@ fn export(segments: &[Segment], folder: &Path, label: &str, audio_map: &[&str]) 
             ]);
         }
         mux.args(["-c", "copy", "-avoid_negative_ts", "make_zero"]);
-        if quick {
+        // The segment CSV ends at the video clock. On shutdown the audio pipe
+        // can drain additional AAC packets after the final frame. Allow for
+        // AAC priming and time-base rounding without extending the clip.
+        mux.arg("-t").arg(format!("{:.6}", duration + 0.040));
+        if quick && (label == "Replay" || small) {
             // Reserve room for MP4 sample tables before writing media. Moving
             // the index afterwards would read and rewrite every byte on the HDD.
-            let seconds = segments.iter().map(|s| s.end - s.start).sum::<f64>().ceil() as u64;
+            let seconds = duration.ceil() as u64;
             let reserve = 65536 + seconds.min(3600) * 4096;
             mux.arg("-moov_size").arg(reserve.to_string());
-        } else if segments.iter().map(|s| s.bytes).sum::<u64>() < 128 * 1024 * 1024 {
+        } else if small {
             mux.args(["-movflags", "+faststart"]);
         }
         Ok(mux.arg(path).output()?)
     };
-    let mut result = mux_clip(fast, &partial)?;
+    let mut result = mux_clip(continuous, &partial)?;
     let mut partial = partial;
-    if fast
-        && !result.status.success()
+    if continuous
+        && (!result.status.success() || !mux_duration_ok(&result.stdout, duration))
         && !String::from_utf8_lossy(&result.stderr)
             .to_ascii_lowercase()
             .contains("no space left")
@@ -304,6 +424,10 @@ fn export(segments: &[Segment], folder: &Path, label: &str, audio_map: &[&str]) 
         "Ошибка сборки MP4. {}",
         String::from_utf8_lossy(&result.stderr)
     );
+    anyhow::ensure!(
+        mux_duration_ok(&result.stdout, duration),
+        "Длительность собранного MP4 отличается от исходных фрагментов"
+    );
     fs::rename(&partial, &output).with_context(|| {
         format!(
             "Готовый файл не удалось переименовать. Он лежит в {}",
@@ -316,6 +440,34 @@ fn export(segments: &[Segment], folder: &Path, label: &str, audio_map: &[&str]) 
 struct PendingReplay {
     seconds: u32,
     reset_buffer: bool,
+}
+
+// Until the MP4 has its final name, keep the old prefix available for rollback.
+// The live buffer only shows the suffix captured after the snapshot. Its normal
+// time limit still applies while a slow disk is writing the clip.
+struct ReplayExport {
+    hidden: usize,
+    bytes: u64,
+    saved: mpsc::Receiver<()>,
+    retired: Vec<PathBuf>,
+}
+
+// Only constructed for a newly-created, private capture directory. The last
+// reader removes it, even if capture was stopped or switched during export.
+struct CacheDir {
+    path: PathBuf,
+}
+
+impl Drop for CacheDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+struct ReplayTask {
+    done: Sender<()>,
+    expired: Vec<PathBuf>,
+    _roots: Vec<Arc<CacheDir>>,
 }
 
 // Scanners and indexers may briefly lock a TS file on Windows. The logical
@@ -358,6 +510,29 @@ fn shader_error(log: &str) -> bool {
             || line.contains("CreateSurfaceFromDX11Native() failed")
             || line.contains("Could not create the texture")
             || line.contains("Error opening encoder")
+    })
+}
+
+// These can precede an audio socket error in either worker. An encoder
+// that could not load or register its input must not loop on audio retries.
+fn nvenc_error(log: &str) -> bool {
+    log.lines().any(|line| {
+        line.contains("Cannot load nvcuda.dll")
+            || line.contains("Cannot load nvEncodeAPI64.dll")
+            || line.contains("No NVENC capable devices found")
+            || line.contains("OpenEncodeSessionEx failed")
+            || line.contains("Driver does not support the required nvenc API")
+            || (line.contains("h264_nvenc")
+                && [
+                    "No capable devices found",
+                    "Error registering an input resource",
+                    "Could not register an input HW frame",
+                    "Error mapping an input resource",
+                    "Error while opening encoder",
+                    "Could not open encoder before EOF",
+                ]
+                .iter()
+                .any(|message| line.contains(message)))
     })
 }
 
@@ -414,8 +589,8 @@ enum Failure {
 impl Failure {
     // The audio socket can close before try_wait observes a failed video
     // worker. Preserve the actual cause when the driver reported one.
-    fn classify(self, lost: bool, conversion: AmdConversion, log: &str) -> Self {
-        if lost || (conversion == AmdConversion::Shader && shader_error(log)) {
+    fn classify(self, lost: bool, conversion: Conversion, log: &str) -> Self {
+        if lost || nvenc_error(log) || (conversion == Conversion::Shader && shader_error(log)) {
             Self::Video
         } else {
             self
@@ -425,6 +600,17 @@ impl Failure {
     // An audio timeout alone does not imply the desktop API failed.
     fn change_video(self, access_lost: bool) -> bool {
         self == Self::Video || access_lost
+    }
+
+    // In the emergency desktop path a slow video source can leave the PCM
+    // socket blocked behind thousands of duplicated frames. Do not retry the
+    // same overloaded GDI worker forever. A device dropout on its own is not
+    // evidence of video trouble, nor is a stalled app-specific window.
+    fn stalled_gdi(self, fallback: bool, stalled_ms: u128, log: &str) -> bool {
+        self == Self::AudioPipe
+            && fallback
+            && stalled_ms >= 3_000
+            && log.lines().any(|line| line.contains("frames duplicated"))
     }
 }
 
@@ -636,7 +822,7 @@ struct Session {
     config: Config,
     monitor: crate::monitors::Monitor,
     backend: Backend,
-    root: PathBuf,
+    root: Arc<CacheDir>,
     child: Child,
     progress: Arc<VideoProgress>,
     closed_until: f64,
@@ -647,12 +833,12 @@ struct Session {
     buffer_bytes: u64,
     recording: Option<Recording>,
     replay_pending: Option<PendingReplay>,
-    replay_jobs: Arc<AtomicUsize>,
+    replay_export: Option<ReplayExport>,
     source: Source,
     input_size: Option<(i32, i32)>,
     window_check: Option<mpsc::Receiver<bool>>,
     window_checks: u8,
-    prior_roots: VecDeque<PathBuf>,
+    prior_roots: VecDeque<Arc<CacheDir>>,
     timeline: f64,
     attempts: u32,
     faults: FaultHistory,
@@ -726,7 +912,8 @@ impl Session {
         let synthetic = levels.synthetic_video.load(Ordering::Relaxed);
         let audio = Audio::start(&config, levels)?;
         let pairs = Audio::pairs(&config);
-        fs::create_dir_all(&root)?;
+        fs::create_dir_all(root.parent().unwrap())?;
+        fs::create_dir(&root)?;
         source.select_conversion(backend, &monitor, &config);
         let spawn = |mut cmd: std::process::Command, source: Source| -> std::io::Result<Child> {
             let log = fs::File::create(root.join("ffmpeg.log"))?;
@@ -759,18 +946,15 @@ impl Session {
                 // open an actual desktop capture input in the fault injection test.
                 assert!(!source.gdi && backend != Backend::GdiCpu);
                 assert!(!config.desktop_on && !config.mic_on);
-                backend.direct_filter_threads(&mut cmd);
                 let fps = backend.fps(config.fps);
-                if backend == Backend::Amd {
-                    let (flags, filter) = if source.amd == AmdConversion::Shader {
-                        (",SHADER=1", "xiv_nv12")
-                    } else {
-                        ("", "vpp_amf=format=nv12")
-                    };
-                    cmd.arg("-init_hw_device")
-                        .arg(format!("d3d11va=cap:{}{flags}", monitor.adapter))
-                        .args(["-filter_hw_device", "cap"]);
-                    format!("testsrc2=s=640x360:r={fps},realtime,format=bgra,setparams=range=full:colorspace=gbr:color_primaries=bt709:color_trc=iec61966-2-1,hwupload,{filter}[v]")
+                if matches!(
+                    backend,
+                    Backend::Amd | Backend::Nvidia | Backend::NvidiaNv12
+                ) {
+                    let shader = source.conversion == Conversion::Shader;
+                    backend.init_devices(&mut cmd, &monitor, shader, false);
+                    let input = format!("testsrc2=s=640x360:r={fps},realtime,format=bgra,setparams=range=full:colorspace=gbr:color_primaries=bt709:color_trc=iec61966-2-1,hwupload");
+                    backend.native_graph(&mut cmd, &input, shader)
                 } else {
                     format!("testsrc2=s=640x360:r={fps},realtime,format=nv12[v]")
                 }
@@ -786,16 +970,16 @@ impl Session {
         };
         // A missing, quarantined or incompatible optional worker must not
         // prevent recording. Reuse the same audio listener on spawn failure.
-        let accelerated = if source.amd == AmdConversion::Shader {
-            config::amd_capture_command().and_then(|cmd| spawn(cmd, source).ok())
+        let accelerated = if source.conversion == Conversion::Shader {
+            config::gpu_capture_command().and_then(|cmd| spawn(cmd, source).ok())
         } else {
             None
         };
         let mut child = if let Some(child) = accelerated {
             child
         } else {
-            if source.amd == AmdConversion::Shader {
-                source.amd = AmdConversion::Stock;
+            if source.conversion == Conversion::Shader {
+                source.conversion = Conversion::Stock;
             }
             match spawn(config::command("ffmpeg.exe"), source) {
                 Ok(child) => child,
@@ -811,7 +995,7 @@ impl Session {
             config,
             monitor,
             backend,
-            root,
+            root: Arc::new(CacheDir { path: root }),
             progress: VideoProgress::watch(&mut child),
             closed_until: 0.,
             child,
@@ -822,7 +1006,7 @@ impl Session {
             buffer_bytes: 0,
             recording: None,
             replay_pending: None,
-            replay_jobs: Default::default(),
+            replay_export: None,
             source,
             input_size,
             window_check: None,
@@ -847,7 +1031,7 @@ impl Session {
         self.recording = old.recording.take();
         self.buffering = old.buffering;
         self.replay_pending = old.replay_pending.take();
-        self.replay_jobs = old.replay_jobs.clone();
+        self.replay_export = old.replay_export.take();
         self.timeline = self.closed.back().map_or(0., |s| s.end).max(
             self.recording
                 .as_ref()
@@ -858,9 +1042,9 @@ impl Session {
         if self
             .closed
             .back()
-            .is_some_and(|s| s.path.starts_with(&old.root))
+            .is_some_and(|s| s.path.starts_with(&old.root.path))
         {
-            self.prior_roots.push_back(std::mem::take(&mut old.root));
+            self.prior_roots.push_back(old.root.clone());
         }
         self.attempts = old.attempts;
         self.faults = old.faults;
@@ -901,8 +1085,21 @@ impl Session {
             .as_ref()
             .is_some_and(|t| t.alive() && t.hidden())
     }
-    fn recover_video(&mut self, lost: bool, repeated: bool) -> bool {
-        if self.config.window_mode && !self.config.bitblt_window() && (!self.frame_seen || repeated)
+    fn recover_video(&mut self, lost: bool, repeated: bool, log: &str) -> bool {
+        // Both workers require NVIDIA's driver. If loading it failed and DXGI
+        // confirms the machine has no such device, avoid another failed launch.
+        if !lost
+            && self.backend == Backend::NvidiaNv12
+            && !self.frame_seen
+            && !self.has_history()
+            && (log.contains("Cannot load nvcuda.dll")
+                || log.contains("Cannot load nvEncodeAPI64.dll"))
+            && matches!(crate::monitors::has_nvidia_adapter(), Ok(false))
+        {
+            self.backend = Backend::DesktopCpu;
+        } else if self.config.window_mode
+            && !self.config.bitblt_window()
+            && (!self.frame_seen || repeated)
         {
             self.config.window_method = config::WindowMethod::BitBlt;
         } else if lost
@@ -914,9 +1111,9 @@ impl Session {
             // An exclusive fullscreen transition temporarily invalidates DXGI.
             // Reopen the same display with the same encoder after the mode settles.
             return true;
-        } else if self.source.amd == AmdConversion::Shader && !lost {
-            // Conversion failed. Keep AMF, FPS and the accumulated timeline.
-            self.source.amd = AmdConversion::Stock;
+        } else if self.source.conversion == Conversion::Shader && !lost {
+            // Conversion failed. Keep the encoder, FPS and the accumulated timeline.
+            self.source.conversion = Conversion::Stock;
         } else if !self.frame_seen && !self.has_history() {
             // Only switch encoders before the first segment. An existing
             // recording must retain its resolution and encoder parameters.
@@ -1002,7 +1199,8 @@ impl Session {
         }
     }
     fn ingest(&mut self, tx: &Sender<Event>, jobs: &Arc<AtomicUsize>) -> Result<()> {
-        let manifest = self.root.join("segments.csv");
+        self.settle_replay()?;
+        let manifest = self.root.path.join("segments.csv");
         let Ok(metadata) = fs::metadata(&manifest) else {
             return Ok(());
         };
@@ -1014,7 +1212,7 @@ impl Session {
         };
         let mut lines = manifest_lines(&text).peekable();
         while let Some(line) = lines.next() {
-            let Some(mut segment) = parse_segment(&self.root, line) else {
+            let Some(mut segment) = parse_segment(&self.root.path, line) else {
                 self.manifest_offset += line.len() as u64;
                 continue;
             };
@@ -1053,6 +1251,7 @@ impl Session {
                     });
                 }
             }
+            segment.continuous = follows(self.closed_until, segment.start);
             self.closed_until = segment.end;
             segment.start += self.timeline;
             segment.end += self.timeline;
@@ -1082,6 +1281,7 @@ impl Session {
                     start: segment.start,
                     end: segment.end,
                     bytes: segment.bytes,
+                    continuous: segment.continuous,
                 });
             }
             self.buffer_bytes += segment.bytes;
@@ -1109,23 +1309,60 @@ impl Session {
     }
 
     fn trim_buffer(&mut self, seconds: u32) -> Result<()> {
-        self.deferred_deletes.retry()?;
         let cutoff = self.closed.back().map_or(0.0, |s| s.end - seconds as f64);
-        while self
-            .closed
-            .front()
-            .is_some_and(|s| s.end <= cutoff + 0.000001)
-        {
+        let count = self.closed.partition_point(|s| s.end <= cutoff + 0.000001);
+        self.discard_prefix(count)
+    }
+
+    fn discard_prefix(&mut self, count: usize) -> Result<()> {
+        self.deferred_deletes.retry()?;
+        for _ in 0..count {
             let old = self.closed.pop_front().unwrap();
             self.buffer_bytes -= old.bytes;
-            self.deferred_deletes.remove(old.path)?;
+            if let Some(job) = self.replay_export.as_mut().filter(|j| j.hidden != 0) {
+                job.hidden -= 1;
+                job.bytes -= old.bytes;
+                // Pruning may overtake a slow export. Never unlink the files
+                // under its reader, even if the buffer is toggled off and on.
+                job.retired.push(old.path);
+            } else {
+                self.deferred_deletes.remove(old.path)?;
+            }
         }
+        self.release_prior_roots();
+        Ok(())
+    }
+
+    fn release_prior_roots(&mut self) {
         while self.prior_roots.front().is_some_and(|root| {
             self.closed
                 .front()
-                .is_none_or(|s| !s.path.starts_with(root))
+                .is_none_or(|s| !s.path.starts_with(&root.path))
         }) {
-            let _ = fs::remove_dir_all(self.prior_roots.pop_front().unwrap());
+            self.prior_roots.pop_front();
+        }
+    }
+
+    fn settle_replay(&mut self) -> Result<()> {
+        let Some(job) = &self.replay_export else {
+            return Ok(());
+        };
+        let committed = match job.saved.try_recv() {
+            Ok(()) => true,
+            Err(mpsc::TryRecvError::Empty) => return Ok(()),
+            // Failed export or worker startup. Make the retained history visible again.
+            Err(mpsc::TryRecvError::Disconnected) => false,
+        };
+        let job = self.replay_export.take().unwrap();
+        if committed {
+            // The export worker unlinks its snapshot off the capture thread.
+            self.closed.drain(..job.hidden);
+            self.buffer_bytes -= job.bytes;
+            self.release_prior_roots();
+        } else {
+            for path in job.retired {
+                self.deferred_deletes.remove(path)?;
+            }
         }
         Ok(())
     }
@@ -1143,7 +1380,10 @@ impl Session {
 
     fn request_replay(&mut self) -> Result<()> {
         anyhow::ensure!(self.buffering, "Сначала включи буфер отката");
-        anyhow::ensure!(self.replay_pending.is_none(), "Откат уже сохраняется");
+        anyhow::ensure!(
+            self.replay_pending.is_none() && self.replay_export.is_none(),
+            "Откат уже сохраняется"
+        );
         self.replay_pending = Some(PendingReplay {
             seconds: self.config.seconds,
             reset_buffer: false,
@@ -1165,20 +1405,47 @@ impl Session {
         }
     }
 
-    fn save_replay(&self, seconds: u32, tx: &Sender<Event>, jobs: &Arc<AtomicUsize>) -> Result<()> {
+    fn save_replay(
+        &mut self,
+        seconds: u32,
+        tx: &Sender<Event>,
+        jobs: &Arc<AtomicUsize>,
+    ) -> Result<()> {
+        anyhow::ensure!(self.replay_export.is_none(), "Откат уже сохраняется");
         let chosen = retained(&self.closed, seconds as f64);
         anyhow::ensure!(
             !chosen.is_empty(),
             "Захват завершился до первого кадра. Откат не сохранён."
         );
-        let dir = config::data_dir().join("jobs").join(config::unique());
-        let segments = pin(&chosen, &dir)?;
+        let expired = self
+            .closed
+            .iter()
+            .take(self.closed.len() - chosen.len())
+            .map(|s| s.path.clone())
+            .collect();
+        let (done, saved) = mpsc::channel();
+        self.replay_export = Some(ReplayExport {
+            hidden: self.closed.len(),
+            bytes: self.buffer_bytes,
+            saved,
+            retired: Vec::new(),
+        });
+        let roots = self
+            .prior_roots
+            .iter()
+            .chain([&self.root])
+            .cloned()
+            .collect();
         spawn_export(
-            segments,
+            chosen,
             PathBuf::from(&self.config.folder),
             "Replay",
             replay_tracks(&self.config),
-            Some(ExportGuard::new(self.replay_jobs.clone())),
+            Some(ReplayTask {
+                done,
+                expired,
+                _roots: roots,
+            }),
             tx.clone(),
             jobs.clone(),
         );
@@ -1230,6 +1497,10 @@ impl Session {
     fn status(&self) -> Status {
         let buffer_visible =
             self.buffering && !self.replay_pending.as_ref().is_some_and(|r| r.reset_buffer);
+        let (hidden, hidden_bytes) = self
+            .replay_export
+            .as_ref()
+            .map_or((0, 0), |job| (job.hidden, job.bytes));
         Status {
             active: self.audio.is_some(),
             connecting: self.audio.is_some()
@@ -1247,12 +1518,11 @@ impl Session {
             buffering: self.buffering,
             recording: self.recording.is_some(),
             finishing: self.recording.as_ref().is_some_and(|r| r.finishing),
-            saving_replay: self.replay_pending.is_some()
-                || self.replay_jobs.load(Ordering::Acquire) > 0,
+            saving_replay: self.replay_pending.is_some() || self.replay_export.is_some(),
             buffered: self
                 .closed
                 .back()
-                .zip(self.closed.front())
+                .zip(self.closed.get(hidden))
                 .filter(|_| buffer_visible)
                 .map_or(0.0, |(b, f)| b.end - f.start),
             recorded: self
@@ -1260,7 +1530,11 @@ impl Session {
                 .as_ref()
                 .and_then(|r| r.segments.last().zip(r.segments.first()))
                 .map_or(0.0, |(b, f)| b.end - f.start),
-            bytes: if buffer_visible { self.buffer_bytes } else { 0 },
+            bytes: if buffer_visible {
+                self.buffer_bytes - hidden_bytes
+            } else {
+                0
+            },
             audio_unavailable: self
                 .audio
                 .as_ref()
@@ -1304,10 +1578,11 @@ impl Session {
         self.audio.take();
     }
     fn error_log(&self) -> String {
-        let text = fs::read_to_string(self.root.join("ffmpeg.log")).unwrap_or_default();
+        let text = fs::read_to_string(self.root.path.join("ffmpeg.log")).unwrap_or_default();
         // FFmpeg can append more than 12 shutdown messages after access loss.
         if desktop_access_lost(&text)
-            || (self.source.amd == AmdConversion::Shader && shader_error(&text))
+            || nvenc_error(&text)
+            || (self.source.conversion == Conversion::Shader && shader_error(&text))
         {
             return text;
         }
@@ -1324,13 +1599,6 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.stop_process();
-        // This directory is always generated under our own cache root.
-        if !self.root.as_os_str().is_empty() {
-            let _ = fs::remove_dir_all(&self.root);
-        }
-        for root in &self.prior_roots {
-            let _ = fs::remove_dir_all(root);
-        }
     }
 }
 fn segment_args(cmd: &mut std::process::Command) {
@@ -1339,15 +1607,18 @@ fn segment_args(cmd: &mut std::process::Command) {
         "-f",
         "segment",
         "-segment_time",
-        "2",
-        // Match forced keyframes at 0.5, 2.5, 4.5 ... without doubling the
-        // number of files to remux for a long replay.
+        "1",
+        // Keyframes at 0.25, 1.25, 2.25 ... (rounded up to a frame).
         "-segment_time_delta",
-        "1.5",
+        "0.75",
         "-segment_format",
         "mpegts",
+        // Preserve the clock within one worker. The TS packet counters restart
+        // per file, so mark their discontinuity explicitly for the demuxer.
+        "-segment_format_options",
+        "mpegts_flags=+initial_discontinuity",
         "-reset_timestamps",
-        "1",
+        "0",
         "-segment_list",
         "segments.csv",
         "-segment_list_type",
@@ -1376,11 +1647,19 @@ fn spawn_export(
     folder: PathBuf,
     label: &'static str,
     audio_map: &'static [&'static str],
-    replay_guard: Option<ExportGuard>,
+    replay: Option<ReplayTask>,
     tx: Sender<Event>,
     jobs: Arc<AtomicUsize>,
 ) {
-    let dir = segments[0].path.parent().unwrap().to_path_buf();
+    let source = segments[0].path.parent().unwrap().to_path_buf();
+    // A replay can read the original, immutable TS files. Only a snapshot
+    // spanning several capture workers needs links in one common directory.
+    let live = replay.is_some() && segments.iter().all(|s| s.path.parent() == Some(&source));
+    let dir = if replay.is_some() {
+        config::data_dir().join("jobs").join(config::unique())
+    } else {
+        source
+    };
     let recovery_path = dir.display().to_string();
     let guard = ExportGuard::new(jobs);
     let worker_tx = tx.clone();
@@ -1388,24 +1667,58 @@ fn spawn_export(
         .name("clip-export".into())
         .spawn(move || {
             let _guard = guard;
-            let result = export(&segments, &folder, label, audio_map);
-            drop(replay_guard);
-            let event = match result {
-                Ok(path) => {
-                    let _ = worker_tx.send(Event::Saved(path));
-                    let _ = fs::remove_dir_all(dir);
-                    return;
-                }
-                Err(error) => Event::Error(format!(
-                    "Не удалось сохранить клип. Исходные фрагменты лежат в {}. {error:#}",
-                    dir.display()
-                )),
+            let result = if replay.is_some() && !live {
+                pin(&segments, &dir).and_then(|parts| export(&parts, &folder, label, audio_map))
+            } else {
+                export(&segments, &folder, label, audio_map)
             };
-            let _ = worker_tx.send(event);
+            match result {
+                Ok(path) => {
+                    if let Some(task) = &replay {
+                        let _ = task.done.send(());
+                    }
+                    let _ = worker_tx.send(Event::Saved(path));
+                    if let Some(task) = &replay {
+                        // Each file is immutable and belongs to this snapshot only.
+                        // A simultaneous recording has its own hard links.
+                        let mut cleanup = DeferredDeletes::default();
+                        for path in task.expired.iter().chain(segments.iter().map(|s| &s.path)) {
+                            let _ = cleanup.remove(path.clone());
+                        }
+                        let _ = cleanup.retry();
+                    }
+                    if !live {
+                        let _ = fs::remove_dir_all(dir);
+                    }
+                }
+                Err(error) => {
+                    // Materialise a recovery copy before releasing the cache lease.
+                    // A running session can also retry from its retained history.
+                    let recovery = if live {
+                        pin(&segments, &dir).is_ok()
+                    } else {
+                        dir.is_dir()
+                    };
+                    let detail = if recovery {
+                        format!("Исходные фрагменты лежат в {}.", dir.display())
+                    } else {
+                        "Не удалось создать резервную копию фрагментов.".into()
+                    };
+                    drop(replay);
+                    let _ = worker_tx.send(Event::Error(format!(
+                        "Не удалось сохранить клип. {detail} {error:#}"
+                    )));
+                }
+            }
         });
     if let Err(error) = worker {
+        let detail = if label == "Recording" {
+            format!(" Фрагменты лежат в {recovery_path}.")
+        } else {
+            String::new()
+        };
         let _ = tx.send(Event::Error(format!(
-            "Не удалось запустить сохранение. Фрагменты лежат в {recovery_path}. {error}"
+            "Не удалось запустить сохранение.{detail} {error}"
         )));
     }
 }
@@ -1427,8 +1740,13 @@ impl Engine {
                 let mut capture_failed = None;
                 let result: Result<()> = (|| {
                     let command = if let Some(current) = session.as_ref() {
-                        let ms = if !current.frame_seen && current.audio.is_some() {
-                            40
+                        let ms = if current.replay_pending.is_some()
+                            || current.recording.as_ref().is_some_and(|r| r.finishing)
+                            || (!current.frame_seen && current.audio.is_some())
+                        {
+                            20
+                        } else if current.replay_export.is_some() {
+                            50
                         } else {
                             150
                         };
@@ -1436,7 +1754,25 @@ impl Engine {
                     } else {
                         rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
                     };
-                    let state_changed = command.is_ok();
+                    let mut state_changed = command.is_ok();
+                    if let Some(s) = &mut session {
+                        // Process a completed export even when capture is paused or
+                        // reconnecting. A new hotkey must never include its prefix.
+                        let exporting = s.replay_export.is_some();
+                        // Catch up BEFORE queuing a cut. A CSV row written between
+                        // polls may already end before the user pressed the shortcut.
+                        fatal = true;
+                        if matches!(
+                            command,
+                            Ok(Command::Replay | Command::Record(_) | Command::Buffer(_))
+                        ) {
+                            s.ingest(&tx, &jobs)?;
+                        } else if exporting {
+                            s.settle_replay()?;
+                        }
+                        fatal = false;
+                        state_changed |= exporting && s.replay_export.is_none();
+                    }
                     match command {
                         Ok(Command::PrepareUpdate(reply)) => {
                             // Serialize with hotkeys. A late reply after a UI timeout
@@ -1505,11 +1841,12 @@ impl Engine {
                                     return Ok(());
                                 }
                                 s.save_replay(s.config.seconds, &tx, &jobs)?;
+                                *status.lock().unwrap() = s.status();
                                 return Ok(());
                             }
                             s.request_replay()?;
                             let _ = tx.send(Event::Info(
-                                "Сохраняю откат… Буфер продолжает работать.".into(),
+                                "Сохраняю откат… Следующий начнётся с нового фрагмента.".into(),
                             ));
                         }
                         Ok(Command::Record(cfg)) => {
@@ -1519,6 +1856,22 @@ impl Engine {
                                     "Дождись возобновления захвата."
                                 );
                                 s.finish_recording(&tx, &jobs);
+                            } else if session.as_ref().is_some_and(|s| {
+                                s.recording.is_some()
+                                    && !s.buffering
+                                    && s.replay_pending.is_none()
+                                    && (s.frame_seen
+                                        || s.progress.frames.load(Ordering::Relaxed) > 0)
+                            }) {
+                                // With no replay buffer sharing the worker, FFmpeg can
+                                // finish the open TS now. Keep feeding PCM until it exits.
+                                let mut s = session.take().unwrap();
+                                let mut finishing = s.status();
+                                finishing.finishing = true;
+                                *status.lock().unwrap() = finishing;
+                                s.finish(&tx, &jobs);
+                                *status.lock().unwrap() = Status::default();
+                                return Ok(());
                             } else {
                                 if session.is_none() {
                                     let mut s = Session::start(cfg, levels.clone())?;
@@ -1550,7 +1903,7 @@ impl Engine {
                             writeln!(
                                 fs::OpenOptions::new()
                                     .append(true)
-                                    .open(s.root.join("ffmpeg.log"))?,
+                                    .open(s.root.path.join("ffmpeg.log"))?,
                                 "Error opening encoder"
                             )?;
                         }
@@ -1561,7 +1914,7 @@ impl Engine {
                             s.child.wait()?;
                             let mut log = fs::OpenOptions::new()
                                 .append(true)
-                                .open(s.root.join("ffmpeg.log"))?;
+                                .open(s.root.path.join("ffmpeg.log"))?;
                             writeln!(log, "[Parsed_ddagrab_0] AcquireNextFrame failed: 887a0026")?;
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -1625,7 +1978,11 @@ impl Engine {
                             *status.lock().unwrap() = s.status();
                             return Ok(());
                         }
+                        let previous_offset = s.manifest_offset;
                         s.ingest(&tx, &jobs)?;
+                        // Publish the first playable frame and each replay boundary now,
+                        // even if the previous progress tick was just a few ms ago.
+                        state_changed |= s.manifest_offset != previous_offset;
                         let mut switch = false;
                         if let Some(rx) = &s.window_check {
                             match rx.try_recv() {
@@ -1688,21 +2045,25 @@ impl Engine {
                             let disk_full =
                                 log.to_ascii_lowercase().contains("no space left on device");
                             let _ = fs::copy(
-                                s.root.join("ffmpeg.log"),
+                                s.root.path.join("ffmpeg.log"),
                                 config::data_dir().join("last-ffmpeg.log"),
                             );
-                            let kind = capture_failed.unwrap_or(Failure::Video).classify(
-                                lost,
-                                s.source.amd,
+                            let failure_kind = capture_failed.unwrap_or(Failure::Video);
+                            let gdi_overload = failure_kind.stalled_gdi(
+                                s.source.gdi && !s.config.window_mode,
+                                stalled_ms,
                                 &log,
                             );
+                            let kind = failure_kind.classify(lost, s.source.conversion, &log);
                             let repeated = s.faults.record(kind, lost, Instant::now());
                             let reason = if lost {
                                 "Потерян доступ к монитору (DXGI 0x887A0026)"
+                            } else if gdi_overload {
+                                "Резервный захват GDI задержал звук. Повторяю прямой захват монитора"
                             } else if kind == Failure::Video
                                 && capture_failed == Some(Failure::AudioPipe)
                             {
-                                "Ошибка видеозахвата AMD"
+                                "Ошибка видеозахвата"
                             } else {
                                 &failure
                             };
@@ -1726,8 +2087,10 @@ impl Engine {
                             {
                                 retry = false;
                             }
-                            if retry && kind.change_video(lost) {
-                                retry = s.recover_video(lost, repeated);
+                            if retry && gdi_overload {
+                                s.source.gdi = false;
+                            } else if retry && kind.change_video(lost) {
+                                retry = s.recover_video(lost, repeated, &log);
                             }
                             if retry {
                                 if s.attempts == 0 {
@@ -1945,8 +2308,8 @@ pub fn capture_test() -> Result<()> {
         s.ingest(&tx, &jobs)?;
         let status = s.status();
         anyhow::ensure!(
-            status.buffered >= 8.0 && status.buffered <= 12.5,
-            "Buffer duration: {}. {}",
+            (2.0..=6.0).contains(&status.buffered) && status.recorded >= 8.0,
+            "Buffer after replay: {}. {}",
             status.buffered,
             s.error_log()
         );
@@ -2169,7 +2532,7 @@ pub fn soak_test() -> Result<()> {
             engine.commands.send(Command::Record(cfg.clone()))?;
             recording = true;
         }
-        if elapsed >= (if quick { 9 } else { 185 }) && !replay {
+        if elapsed >= (if quick { 10 } else { 185 }) && !replay {
             engine.commands.send(Command::Replay)?;
             replay = true;
         }
@@ -2260,14 +2623,36 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "requires AMD and xiv-amd-v1, synthetic video and silent audio"]
+    #[ignore = "requires AMD and xiv-gpu-v2, synthetic video and silent audio"]
     fn amd_conversion_failure_keeps_recording_and_two_track_replay() -> Result<()> {
+        conversion_failure_checks(Backend::Amd)
+    }
+
+    #[test]
+    #[ignore = "requires NVIDIA display and NVENC, synthetic video and silent audio"]
+    fn nvenc_conversion_failure_keeps_recording_and_two_track_replay() -> Result<()> {
+        conversion_failure_checks(Backend::Nvidia)
+    }
+
+    #[test]
+    #[ignore = "requires an Intel/AMD display with separate NVIDIA encoder, synthetic inputs"]
+    fn nvenc_hybrid_failure_keeps_recording_and_two_track_replay() -> Result<()> {
+        conversion_failure_checks(Backend::NvidiaNv12)
+    }
+
+    fn conversion_failure_checks(backend: Backend) -> Result<()> {
+        let encoder = if backend == Backend::Amd {
+            config::Encoder::Auto
+        } else {
+            config::Encoder::Nvidia
+        };
         let m = crate::monitors::enumerate()?
             .into_iter()
-            .find(|m| m.vendor_id == 0x1002)
-            .context("AMD adapter required")?;
+            .find(|m| Backend::select(encoder, m.vendor_id) == backend)
+            .context("No suitable display adapter")?;
         let root = config::data_dir().join("test").join(config::unique());
         let cfg = Config {
+            encoder,
             adapter: m.adapter,
             output: m.output,
             desktop_on: false,
@@ -2279,7 +2664,7 @@ mod tests {
         let levels = Arc::new(Levels::default());
         levels.synthetic_video.store(true, Ordering::Relaxed);
         let mut s = Session::start(cfg, levels.clone())?;
-        assert_eq!(s.source.amd, AmdConversion::Shader);
+        assert_eq!(s.source.conversion, Conversion::Shader);
         let (tx, rx) = mpsc::channel();
         let jobs = Arc::new(AtomicUsize::new(0));
         s.toggle_record(&tx)?;
@@ -2297,19 +2682,19 @@ mod tests {
             }
             Ok(())
         };
-        wait(&mut s, 2)?;
+        wait(&mut s, 3)?;
         let prior = s.status().buffered;
         // Only kill our synthetic child. No real desktop or audio source.
         s.child.kill()?;
         s.child.wait()?;
         s.suspend(&tx, &jobs)?;
-        assert!(s.recover_video(false, false));
-        assert_eq!(s.backend, Backend::Amd);
-        assert_eq!(s.source.amd, AmdConversion::Stock);
+        assert!(s.recover_video(false, false, ""));
+        assert_eq!(s.backend, backend);
+        assert_eq!(s.source.conversion, Conversion::Stock);
         s.reconnect(levels)?;
-        assert_eq!(s.source.amd, AmdConversion::Stock);
+        assert_eq!(s.source.conversion, Conversion::Stock);
         assert!(s.status().buffered >= prior && s.status().recording);
-        wait(&mut s, 2)?;
+        wait(&mut s, 3)?;
         assert!(s.status().buffered > prior + 2.);
         s.request_replay()?;
         s.finish(&tx, &jobs);
@@ -2345,7 +2730,10 @@ mod tests {
                     .as_str()
                     .context("missing audio")?
                     .parse::<f64>()?;
-                assert!((duration - seconds).abs() < 0.18);
+                assert!(
+                    (duration - seconds).abs() < 0.18,
+                    "video={duration} audio={seconds}"
+                );
             }
             let check = config::command("ffmpeg.exe")
                 .args(["-v", "error", "-xerror", "-i"])
@@ -2369,19 +2757,101 @@ mod tests {
     }
 
     #[test]
+    fn nvenc_startup_error_wins_over_the_audio_socket_close() {
+        for log in [
+            "Cannot load nvcuda.dll",
+            "Cannot load nvEncodeAPI64.dll",
+            "[h264_nvenc] OpenEncodeSessionEx failed: unsupported device",
+            "Driver does not support the required nvenc API version",
+            "[h264_nvenc] No NVENC capable devices found",
+            "[h264_nvenc] No capable devices found",
+            "[h264_nvenc] Error registering an input resource",
+            "[h264_nvenc] Error mapping an input resource",
+            "[enc:h264_nvenc] Error while opening encoder",
+        ] {
+            for mode in [Conversion::Stock, Conversion::Shader, Conversion::Auto] {
+                assert_eq!(
+                    Failure::AudioPipe.classify(false, mode, log),
+                    Failure::Video
+                );
+            }
+        }
+        assert!(!nvenc_error("h264_nvenc - no audio packets"));
+        assert!(!nvenc_error("Failed registering an audio device"));
+    }
+
+    #[test]
+    #[ignore = "requires a machine without NVIDIA, synthetic video and silent audio"]
+    fn absent_nvenc_driver_still_produces_a_decodable_replay() -> Result<()> {
+        anyhow::ensure!(
+            !crate::monitors::has_nvidia_adapter()?,
+            "Requires a non-NVIDIA PC"
+        );
+        let m = crate::monitors::enumerate()?.remove(0);
+        let folder = config::data_dir().join("test").join(config::unique());
+        let cfg = Config {
+            adapter: m.adapter,
+            output: m.output,
+            encoder: config::Encoder::Nvidia,
+            desktop_on: false,
+            mic_on: false,
+            replay_two_tracks: true,
+            folder: folder.to_string_lossy().into(),
+            ..Default::default()
+        };
+        let levels = Arc::new(Levels::default());
+        levels.synthetic_video.store(true, Ordering::Relaxed);
+        let engine = Engine::start(levels);
+        engine.commands.send(Command::Buffer(cfg))?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut requested = false;
+        loop {
+            let status = engine.status();
+            if !requested && status.buffered > 1. {
+                assert!(status.software && status.buffering && !status.recovering);
+                engine.commands.send(Command::Replay)?;
+                requested = true;
+            }
+            match engine.events.recv_timeout(Duration::from_millis(100)) {
+                Ok(Event::Error(e)) => anyhow::bail!("{e}"),
+                Ok(Event::Saved(path)) => {
+                    let check = config::command("ffmpeg.exe")
+                        .args(["-v", "error", "-xerror", "-i"])
+                        .arg(&path)
+                        .args([
+                            "-map", "0:v:0", "-map", "0:a:0", "-map", "0:a:1", "-f", "null", "-",
+                        ])
+                        .output()?;
+                    anyhow::ensure!(
+                        check.status.success() && check.stderr.is_empty(),
+                        "{}",
+                        String::from_utf8_lossy(&check.stderr)
+                    );
+                    return Ok(());
+                }
+                _ => {}
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "Missing software fallback replay"
+            );
+        }
+    }
+
+    #[test]
     fn distinguish_shader_failure_from_audio_timeout_or_display_loss() {
         let dxgi = "[Parsed_ddagrab_0] AcquireNextFrame failed: 887a0026";
         assert_eq!(
-            Failure::AudioPipe.classify(desktop_access_lost(dxgi), AmdConversion::Stock, dxgi),
+            Failure::AudioPipe.classify(desktop_access_lost(dxgi), Conversion::Stock, dxgi),
             Failure::Video
         );
         let shader = "[Parsed_xiv_nv12_1] D3D11 texture view: 80070057";
         assert_eq!(
-            Failure::AudioPipe.classify(false, AmdConversion::Shader, shader),
+            Failure::AudioPipe.classify(false, Conversion::Shader, shader),
             Failure::Video
         );
         assert_eq!(
-            Failure::AudioPipe.classify(false, AmdConversion::Shader, "Connection reset"),
+            Failure::AudioPipe.classify(false, Conversion::Shader, "Connection reset"),
             Failure::AudioPipe
         );
         assert!(shader_error(
@@ -2420,19 +2890,19 @@ mod tests {
             anyhow::ensure!(Instant::now() < deadline, "{}", session.error_log());
         }
         session.suspend(&tx, &jobs)?;
-        let sample = session.root.join("two-seconds.ts");
+        let sample = session.root.path.join("one-second.ts");
         fs::copy(&session.closed[1].path, &sample)?;
         session.trim_buffer(0)?;
         let mut file = fs::OpenOptions::new()
             .append(true)
-            .open(session.root.join("segments.csv"))?;
-        for i in 0..600 {
+            .open(session.root.path.join("segments.csv"))?;
+        for i in 0..1200 {
             let name = format!("part-{:09}.ts", 1000 + i);
-            fs::hard_link(&sample, session.root.join(&name))?;
-            writeln!(file, "{name},{},{}", i * 2, i * 2 + 2)?;
+            fs::hard_link(&sample, session.root.path.join(&name))?;
+            writeln!(file, "{name},{i},{}", i + 1)?;
             if i % 20 == 19 {
                 session.ingest(&tx, &jobs)?;
-                assert_eq!(session.closed.len(), (i + 1).min(300));
+                assert_eq!(session.closed.len(), (i + 1).min(600));
             }
         }
         drop(file);
@@ -2641,8 +3111,9 @@ mod tests {
         println!("{backend:?} first progress={first:?} first chunk={chunk:?} ticks={ticks:?}");
         assert!(ticks.starts_with(&[0, 1, 2, 3, 4]));
         assert!(first.is_some() && chunk.is_some());
-        assert_eq!(segments.len(), 4);
-        assert!(segments[0].end < 0.7);
+        assert_eq!(segments.len(), 6);
+        assert!(segments[0].end < 0.40);
+        assert!(segments[1..].iter().all(|s| s.continuous));
         for n in [1, segments.len()] {
             let pinned = pin(&segments[..n], &root.join(format!("snapshot-{n}")))?;
             let out = export(&pinned, &root, "Replay", &["0:a:0"])?;
@@ -2680,15 +3151,18 @@ mod tests {
                 start: i as f64 * 2.,
                 end: i as f64 * 2. + 2.,
                 bytes: 0,
+                continuous: false,
             })
             .collect();
-        let data = concat_list(&parts, true).unwrap();
-        assert_eq!(data.matches("option probesize").count(), 3);
-        assert!(data.starts_with("file 'clip-000000000.ts'\nduration "));
-        assert!(data.contains("file 'clip-000000004.ts'\nduration "));
-        assert!(!concat_list(&parts, false).unwrap().contains("option"));
+        let data = concat_list(&parts, true, |_| unreachable!()).unwrap();
+        assert_eq!(data.lines().count(), 5);
+        assert!(data.starts_with("clip-000000000.ts\n"));
+        assert!(data.ends_with("clip-000000004.ts\n"));
+        let slow = concat_list(&parts, false, |_| None).unwrap();
+        assert!(slow.starts_with("file 'clip-000000000.ts'\nduration "));
+        assert!(!slow.contains("option"));
         parts[2].path = PathBuf::from("other.ts");
-        assert!(concat_list(&parts, true).is_err());
+        assert!(concat_list(&parts, true, |_| unreachable!()).is_err());
     }
 
     #[test]
@@ -2697,10 +3171,10 @@ mod tests {
         let dir = PathBuf::from(std::env::var_os("XIV_BENCH_TS").context("fixture")?);
         let output = PathBuf::from(std::env::var_os("XIV_BENCH_OUT").context("destination")?);
         fs::create_dir(&output)?;
-        let segments = read_segments(&dir);
+        let segments = VecDeque::from(read_segments(&dir));
         anyhow::ensure!(!segments.is_empty(), "no TS");
         let start = Instant::now();
-        let parts = pin(&segments, &dir.join(config::unique()))?;
+        let parts = retained(&segments, f64::INFINITY);
         let pinned = start.elapsed();
         let file = export(&parts, &output, "Replay", &["0:a:0?"])?;
         println!(
@@ -2710,7 +3184,6 @@ mod tests {
             start.elapsed(),
             file.metadata()?.len()
         );
-        fs::remove_dir_all(parts[0].path.parent().unwrap())?;
         Ok(())
     }
 
@@ -2757,7 +3230,7 @@ mod tests {
                     "color=s=128x72:r=30:d=7[v]",
                 ]);
                 // Exercise the same filter thread limits with every mix layout.
-                Backend::Amd.direct_filter_threads(&mut cmd);
+                Backend::Amd.direct_filter_threads(&mut cmd, false);
                 map_mixes(&mut cmd, pairs);
                 Backend::DesktopCpu.encoder(&mut cmd, &cfg);
                 segment_args(&mut cmd);
@@ -3117,16 +3590,16 @@ mod tests {
         }
         // Accelerated rolling-buffer test: reuse one valid TS, advance
         // through 25 minutes of CSV entries and lose one file at minute 20.
-        let seed = session.root.join("seed.ts");
+        let seed = session.root.path.join("seed.ts");
         fs::copy(&session.closed.front().unwrap().path, &seed)?;
         session.trim_buffer(0)?;
         let mut csv = fs::OpenOptions::new()
             .append(true)
-            .open(session.root.join("segments.csv"))?;
+            .open(session.root.path.join("segments.csv"))?;
         for n in 0..750 {
             let name = format!("part-{:09}.ts", 1000 + n);
             if n != 600 {
-                fs::hard_link(&seed, session.root.join(&name))?;
+                fs::hard_link(&seed, session.root.path.join(&name))?;
             }
             writeln!(csv, "{name},{},{}", 2 * n, 2 * n + 2)?;
             if n % 25 == 0 || n == 749 {
@@ -3225,19 +3698,17 @@ mod tests {
         thread::sleep(Duration::from_secs(21));
         let held = engine.status();
         assert!(
-            held.paused && held.buffered == paused.buffered,
-            "paused={} hidden={} buffered={} expected={} recovering={}",
+            held.paused && held.buffered == 0. && held.recording,
+            "paused={} hidden={} buffered={} expected=0 recovering={}",
             held.paused,
             cfg.window.as_ref().unwrap().hidden(),
             held.buffered,
-            paused.buffered,
             held.recovering
         );
         unsafe {
             ShowWindowAsync(hwnd as _, SW_SHOWNOACTIVATE);
         }
-        let restored =
-            wait(&|s| !s.recovering && s.recording && s.buffered >= paused.buffered + 1.9)?;
+        let restored = wait(&|s| !s.recovering && s.recording && s.buffered >= 1.9)?;
         unsafe {
             use windows_sys::Win32::UI::WindowsAndMessaging::*;
             anyhow::ensure!(
@@ -3261,10 +3732,10 @@ mod tests {
             assert!(lost.buffered >= prev && lost.recording);
             engine.commands.send(Command::Replay)?;
             assert!(saved_duration()? >= prev - 0.2);
-            wait(&|s| s.recording && !s.recovering && s.buffered >= prev + 1.9)?;
+            wait(&|s| s.recording && !s.recovering && s.buffered >= 1.9)?;
         }
         engine.commands.send(Command::Replay)?;
-        assert!(saved_duration()? > restored.buffered + 3.);
+        assert!(saved_duration()? >= 1.9);
         engine.commands.send(Command::Record(cfg.clone()))?;
         assert!(saved_duration()? > restored.buffered + 3.);
         engine.commands.send(Command::Buffer(cfg.clone()))?;
@@ -3350,6 +3821,7 @@ mod tests {
                 if secs >= 375 && baseline.is_none() {
                     baseline = Some((frames, dup));
                     if synthetic {
+                        assert!((299.0..=301.1).contains(&session.status().buffered));
                         session.request_replay()?;
                     }
                 }
@@ -3369,7 +3841,7 @@ mod tests {
             thread::sleep(Duration::from_millis(100));
         }
         if synthetic {
-            assert!((299.0..=302.1).contains(&session.status().buffered));
+            assert!((51.0..=56.0).contains(&session.status().buffered));
         }
         session.finish(&tx, &jobs);
         let deadline = Instant::now() + Duration::from_secs(180);
@@ -3421,7 +3893,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a Windows desktop and FFmpeg"]
+    #[ignore = "generated picture, silent audio, replay closes after buffer shutdown"]
     fn early_replay_survives_immediate_buffer_disable() -> Result<()> {
         let monitor = crate::monitors::enumerate()?.remove(0);
         let folder = config::data_dir().join("test").join(config::unique());
@@ -3433,7 +3905,9 @@ mod tests {
             folder: folder.to_string_lossy().into_owned(),
             ..Config::default()
         };
-        let engine = Engine::start(Arc::new(Levels::default()));
+        let levels = Arc::new(Levels::default());
+        levels.synthetic_video.store(true, Ordering::Relaxed);
+        let engine = Engine::start(levels);
         engine.commands.send(Command::Buffer(cfg.clone()))?;
         engine.commands.send(Command::Replay)?;
         engine.commands.send(Command::Buffer(cfg))?;
@@ -3491,6 +3965,7 @@ mod tests {
             start: 0.0,
             end: 2.0,
             bytes: 0,
+            continuous: false,
         });
         let job = root.join("snapshot");
         assert!(pin(&segments, &job).is_err());
@@ -3525,8 +4000,8 @@ mod tests {
         levels.synthetic_video.store(true, Ordering::Relaxed);
         let mut source = Source::new(&monitor, &cfg);
         source.select_conversion(Backend::for_vendor(monitor.vendor_id), &monitor, &cfg);
-        let stock_amd =
-            source.amd == AmdConversion::Shader && config::amd_capture_command().is_some();
+        let stock_gpu =
+            source.conversion == Conversion::Shader && config::gpu_capture_command().is_some();
         let engine = Engine::start(levels);
         engine.commands.send(Command::Record(cfg.clone()))?;
         engine.commands.send(Command::SimulateEncoderFailure)?;
@@ -3535,8 +4010,8 @@ mod tests {
         loop {
             let status = engine.status();
             saw_recovery |= status.recovering;
-            let expected = if stock_amd {
-                status.encoder_label == Backend::Amd.label()
+            let expected = if stock_gpu {
+                status.encoder_label == Backend::for_vendor(monitor.vendor_id).label()
             } else {
                 [Backend::DesktopCpu.label(), Backend::NvidiaNv12.label()]
                     .contains(&status.encoder_label)
@@ -3721,6 +4196,7 @@ mod tests {
                 },
                 end: (i + 1) as f64 * 2.0 + 0.021333,
                 bytes: 0,
+                continuous: false,
             })
             .collect();
         assert_eq!(retained(&q, 180.0).len(), 90);
@@ -3734,6 +4210,7 @@ mod tests {
                 start: i as f64 * 2.0,
                 end: (i + 1) as f64 * 2.0,
                 bytes: 0,
+                continuous: false,
             })
             .collect();
         let r = retained(&q, 180.0);
@@ -3777,6 +4254,7 @@ mod tests {
                 start: 0.0,
                 end: 2.0,
                 bytes: 0,
+                continuous: false,
             }],
             &root.join("job"),
         )

@@ -289,12 +289,12 @@ pub fn command(name: &str) -> Command {
 
 // Only run the versioned worker shipped beside the application. In
 // particular, do not search PATH or the working directory for this optional exe.
-pub fn amd_capture_command() -> Option<Command> {
+pub fn gpu_capture_command() -> Option<Command> {
     #[cfg(test)]
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     #[cfg(not(test))]
     let base = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    let worker = base.join("tools").join("xiv-amd-v1.exe");
+    let worker = base.join("tools").join("xiv-gpu-v2.exe");
     worker.is_file().then(|| hidden_command(&worker))
 }
 

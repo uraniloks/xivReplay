@@ -725,6 +725,9 @@ impl App {
             let controls = |left: &mut egui::Ui, right: &mut egui::Ui| {
                 let toggle = button(left, toggle_label, can_toggle, toggle_style).clicked();
                 let replay = button(right, save_label, can_save, Action::Primary)
+                    .on_hover_text(
+                        "Следующий откат начнётся с новых кадров. Обычная запись продолжится.",
+                    )
                     .on_disabled_hover_text(if self.status.saving_replay {
                         "Идёт сборка MP4. Захват продолжается."
                     } else {

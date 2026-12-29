@@ -51,3 +51,24 @@ pub fn enumerate() -> anyhow::Result<Vec<Monitor>> {
     );
     Ok(result)
 }
+
+// A laptop's NVIDIA adapter may own no displays. Only a complete DXGI walk
+// can rule it out. Never infer absence from the monitor list or an API error.
+pub fn has_nvidia_adapter() -> windows::core::Result<bool> {
+    use windows::Win32::Graphics::Dxgi::DXGI_ERROR_NOT_FOUND;
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+        for i in 0..u32::MAX {
+            match factory.EnumAdapters1(i) {
+                Ok(adapter) => {
+                    if adapter.GetDesc1()?.VendorId == 0x10de {
+                        return Ok(true);
+                    }
+                }
+                Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => return Ok(false),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(true)
+    }
+}
